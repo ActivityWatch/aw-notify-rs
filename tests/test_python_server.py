@@ -8,6 +8,7 @@ Set AW_NOTIFY_BIN to test a binary outside target/debug/aw-notify.
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -57,8 +58,10 @@ class PythonServerCheckin(unittest.TestCase):
                 self.request("GET", "/api/0/info")
                 break
             except OSError:
-                if server.poll() is not None or time.monotonic() > deadline:
-                    self.fail(f"aw-server did not start: {server.stderr.read()}")
+                if server.poll() is not None:
+                    self.fail(f"aw-server exited: {server.stderr.read()}")
+                if time.monotonic() > deadline:
+                    self.fail("aw-server did not answer within 60s")
                 time.sleep(0.2)
 
     @staticmethod
@@ -86,7 +89,10 @@ class PythonServerCheckin(unittest.TestCase):
     def test_checkin_reports_todays_time(self):
         # aw-notify looks the buckets up by gethostname(), as the watchers do.
         host = socket.gethostname()
-        start = datetime.now(timezone.utc) - timedelta(minutes=30)
+        # The event ends now, so part of it is always inside aw-notify's "today",
+        # whatever the time of day the test runs at.
+        duration = 1500
+        start = datetime.now(timezone.utc) - timedelta(seconds=duration)
         for kind, data in (
             ("window", {"app": "vim", "title": "main.rs"}),
             ("afk", {"status": "not-afk"}),
@@ -97,7 +103,7 @@ class PythonServerCheckin(unittest.TestCase):
                 f"/api/0/buckets/{bucket}",
                 {"client": "test", "type": kind, "hostname": host},
             )
-            event = {"timestamp": start.isoformat(), "duration": 1500, "data": data}
+            event = {"timestamp": start.isoformat(), "duration": duration, "data": data}
             self.request("POST", f"/api/0/buckets/{bucket}/events", [event])
         self.request("POST", "/api/0/settings/aw-notify", {"enabled": True})
 
@@ -113,7 +119,10 @@ class PythonServerCheckin(unittest.TestCase):
         self.assertEqual(len(messages), 1, result.stdout)
         self.assertEqual(messages[0]["title"], "Time today")
         # vim falls under the default Work > Programming category.
-        self.assertIn("Work: 25m", messages[0]["message"])
+        # Up to 25m: the part before the day boundary is not counted.
+        match = re.search(r"Work: (\d+)m", messages[0]["message"])
+        self.assertTrue(match, messages[0]["message"])
+        self.assertLessEqual(int(match.group(1)), 25)
 
 
 if __name__ == "__main__":

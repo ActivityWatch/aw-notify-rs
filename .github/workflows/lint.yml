@@ -59,9 +59,10 @@ jobs:
           python3 tests/test_opt_in.py
 
       # The Qt bundle runs Python aw-server, whose query parser differs from
-      # aw-server-rust (ActivityWatch/aw-notify#17).
+      # aw-server-rust (ActivityWatch/aw-notify#17). Pinned to the aw-server
+      # commit that v0.14.4 bundles; bump it deliberately.
       - name: Test check-in against Python aw-server
         run: |
           python3 -m venv /tmp/aw-server-venv
-          /tmp/aw-server-venv/bin/pip install --quiet git+https://github.com/ActivityWatch/aw-server.git
+          /tmp/aw-server-venv/bin/pip install --quiet git+https://github.com/ActivityWatch/aw-server.git@c31824f740c1fa89b263ce6280c80ed71ecee0ee
           AW_SERVER_BIN=/tmp/aw-server-venv/bin/aw-server python3 tests/test_python_server.py -v
