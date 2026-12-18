@@ -228,7 +228,7 @@ checksum = "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8"
 [[package]]
 name = "aw-client-rust"
 version = "0.1.0"
-source = "git+https://github.com/ActivityWatch/aw-server-rust?branch=master#f7900f9ca7ca51ef4a73a08c97d72f03f1522e99"
+source = "git+https://github.com/ActivityWatch/aw-server-rust?branch=master#4227f2d1ff84a70669d7fe08b34dabaeb57b1f7d"
 dependencies = [
  "aw-models",
  "aw-transform",
@@ -250,7 +250,7 @@ dependencies = [
 [[package]]
 name = "aw-models"
 version = "0.1.0"
-source = "git+https://github.com/ActivityWatch/aw-server-rust?branch=master#f7900f9ca7ca51ef4a73a08c97d72f03f1522e99"
+source = "git+https://github.com/ActivityWatch/aw-server-rust?branch=master#4227f2d1ff84a70669d7fe08b34dabaeb57b1f7d"
 dependencies = [
  "chrono",
  "log",
@@ -298,7 +298,7 @@ dependencies = [
 [[package]]
 name = "aw-transform"
 version = "0.1.0"
-source = "git+https://github.com/ActivityWatch/aw-server-rust?branch=master#f7900f9ca7ca51ef4a73a08c97d72f03f1522e99"
+source = "git+https://github.com/ActivityWatch/aw-server-rust?branch=master#4227f2d1ff84a70669d7fe08b34dabaeb57b1f7d"
 dependencies = [
  "aw-models",
  "chrono",

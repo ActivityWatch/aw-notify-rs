@@ -86,7 +86,9 @@ class PythonServerCheckin(unittest.TestCase):
         self.assertLess(response.status, 400, f"{method} {path}: {data!r}")
         return data
 
-    def test_checkin_reports_todays_time(self):
+    def assert_checkin_minutes(self, category):
+        """Seed 25 minutes of vim, run a check-in and assert CATEGORY's minutes
+        match what aw-notify's logical day should count."""
         # aw-notify looks the buckets up by gethostname(), as the watchers do.
         host = socket.gethostname()
         # The event ends now, so part of it is always inside aw-notify's "today",
@@ -119,11 +121,10 @@ class PythonServerCheckin(unittest.TestCase):
         messages = [json.loads(line) for line in result.stdout.splitlines() if line]
         self.assertEqual(len(messages), 1, result.stdout)
         self.assertEqual(messages[0]["title"], "Time today")
-        # vim falls under the default Work > Programming category. aw-notify's
-        # logical day starts at 04:00 local (src/scheduling.rs TIME_OFFSET), so
-        # the part of the event before that boundary is not counted.
-        match = re.search(r"Work: (\d+)m", messages[0]["message"])
+        match = re.search(re.escape(category) + r": (\d+)m", messages[0]["message"])
         self.assertTrue(match, messages[0]["message"])
+        # aw-notify's logical day starts at 04:00 local (src/scheduling.rs
+        # TIME_OFFSET), so the part of the event before that boundary is not counted.
         local_end = end.astimezone()
         day_start = local_end.replace(hour=4, minute=0, second=0, microsecond=0)
         if local_end < day_start:
@@ -133,9 +134,26 @@ class PythonServerCheckin(unittest.TestCase):
         self.assertLessEqual(
             abs(int(match.group(1)) - expected),
             1,
-            f"expected Work: {expected}m (day starts {day_start.isoformat()}), "
+            f"expected {category}: {expected}m (day starts {day_start.isoformat()}), "
             f"got {messages[0]['message']!r}",
         )
+
+    def test_checkin_reports_todays_time(self):
+        # vim falls under the default Work > Programming category.
+        self.assert_checkin_minutes("Work")
+
+    def test_checkin_with_quotes_in_category_rules(self):
+        # A `"` in a category name or regex used to reach the query unescaped,
+        # and both aw-servers rejected the query with 400 (aw-notify#17,
+        # fixed in aw-server-rust#963).
+        category = 'Say "hi"'
+        rule = {"type": "regex", "regex": 'vi"?m', "ignore_case": True}
+        self.request(
+            "POST",
+            "/api/0/settings/classes",
+            [{"id": 1, "name": [category], "rule": rule}],
+        )
+        self.assert_checkin_minutes(category)
 
 
 if __name__ == "__main__":
