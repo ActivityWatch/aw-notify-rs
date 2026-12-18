@@ -49,3 +49,7 @@ Thumbs.db
 *.msi
 *.msm
 *.msp
+
+# Python
+__pycache__/
+*.pyc
