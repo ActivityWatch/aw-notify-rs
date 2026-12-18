@@ -92,7 +92,8 @@ class PythonServerCheckin(unittest.TestCase):
         # The event ends now, so part of it is always inside aw-notify's "today",
         # whatever the time of day the test runs at.
         duration = 1500
-        start = datetime.now(timezone.utc) - timedelta(seconds=duration)
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(seconds=duration)
         for kind, data in (
             ("window", {"app": "vim", "title": "main.rs"}),
             ("afk", {"status": "not-afk"}),
@@ -118,11 +119,23 @@ class PythonServerCheckin(unittest.TestCase):
         messages = [json.loads(line) for line in result.stdout.splitlines() if line]
         self.assertEqual(len(messages), 1, result.stdout)
         self.assertEqual(messages[0]["title"], "Time today")
-        # vim falls under the default Work > Programming category.
-        # Up to 25m: the part before the day boundary is not counted.
+        # vim falls under the default Work > Programming category. aw-notify's
+        # logical day starts at 04:00 local (src/scheduling.rs TIME_OFFSET), so
+        # the part of the event before that boundary is not counted.
         match = re.search(r"Work: (\d+)m", messages[0]["message"])
         self.assertTrue(match, messages[0]["message"])
-        self.assertLessEqual(int(match.group(1)), 25)
+        local_end = end.astimezone()
+        day_start = local_end.replace(hour=4, minute=0, second=0, microsecond=0)
+        if local_end < day_start:
+            day_start -= timedelta(days=1)
+        overlap = end - max(start, day_start.astimezone(timezone.utc))
+        expected = min(25, int(overlap.total_seconds() // 60))
+        self.assertLessEqual(
+            abs(int(match.group(1)) - expected),
+            1,
+            f"expected Work: {expected}m (day starts {day_start.isoformat()}), "
+            f"got {messages[0]['message']!r}",
+        )
 
 
 if __name__ == "__main__":
