@@ -11,16 +11,17 @@ pub fn to_utc(time: &Zoned) -> Result<DateTime<Utc>> {
     .ok_or_else(|| anyhow!("Timestamp is out of range"))
 }
 
-/// The logical day `now` belongs to: days start at 04:00, so 02:00 is still yesterday.
+/// The logical day `now` belongs to: with the default 04:00 day start, 02:00 is still yesterday.
 pub fn logical_date(now: &Zoned) -> Result<Date> {
-    let offset = crate::TIME_OFFSET.num_hours().hours();
+    let offset = crate::day_start_offset().num_minutes().minutes();
     Ok(now.datetime().checked_sub(offset)?.date())
 }
 
-/// Bounds of the logical day containing `date`, from 04:00 to 04:00.
+/// Bounds of the logical day containing `date`, from day start to day start.
 /// Each boundary resolves on its own calendar date, preserving 23/25-hour days.
 pub fn day_bounds(date: &Zoned) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
-    let start = logical_date(date)?.at(crate::TIME_OFFSET.num_hours() as i8, 0, 0, 0);
+    let minutes = crate::day_start_offset().num_minutes();
+    let start = logical_date(date)?.at((minutes / 60) as i8, (minutes % 60) as i8, 0, 0);
     let timezone = date.time_zone();
     Ok((
         to_utc(&start.to_zoned(timezone.clone())?)?,

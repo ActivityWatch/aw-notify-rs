@@ -20,7 +20,7 @@ use std::cmp::Ordering as cmpOrdering;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time;
@@ -67,7 +67,39 @@ type ClassesCacheValue = (DateTime<Utc>, Vec<ClassSetting>);
 static CLASSES_CACHE: Lazy<DashMap<String, ClassesCacheValue>> = Lazy::new(DashMap::new);
 
 // Constants (matching Python exactly)
-const TIME_OFFSET: Duration = Duration::hours(4);
+/// Start of the logical day in minutes after midnight, from the server's
+/// `startOfDay` setting (the one aw-webui uses). Defaults to 04:00.
+const DEFAULT_DAY_START_MINUTES: i64 = 4 * 60;
+static DAY_START_MINUTES: AtomicI64 = AtomicI64::new(DEFAULT_DAY_START_MINUTES);
+
+fn day_start_offset() -> Duration {
+    Duration::minutes(DAY_START_MINUTES.load(Ordering::Relaxed))
+}
+
+/// Parse aw-webui's `startOfDay` ("HH:MM", optionally ":SS") into minutes after midnight.
+fn parse_start_of_day(value: &str) -> Option<i64> {
+    let mut parts = value.trim().split(':');
+    let hours: i64 = parts.next()?.parse().ok()?;
+    let minutes: i64 = parts.next()?.parse().ok()?;
+    ((0..24).contains(&hours) && (0..60).contains(&minutes)).then_some(hours * 60 + minutes)
+}
+
+/// Refresh the day start from the server, keeping the current value on error.
+fn refresh_start_of_day(client: &aw_client_rust::blocking::AwClient) {
+    match client.get_setting("startOfDay") {
+        Ok(v) => match v.as_str().and_then(parse_start_of_day) {
+            Some(minutes) => {
+                let old = DAY_START_MINUTES.swap(minutes, Ordering::Relaxed);
+                if old != minutes {
+                    log::info!("Day starts at {:02}:{:02}", minutes / 60, minutes % 60);
+                }
+            }
+            None if v.is_null() => {}
+            None => log::warn!("Ignoring invalid startOfDay setting: {}", v),
+        },
+        Err(e) => log::warn!("Failed to fetch startOfDay: {}", e),
+    }
+}
 const CACHE_TTL_SECONDS: i64 = 60;
 
 /// Category aggregation mode
@@ -401,6 +433,7 @@ fn start_service(hostname: String, config: NotificationConfig) -> Result<()> {
     let (shutdown_tx_monitor, shutdown_rx_monitor) = bounded::<()>(1);
     let (shutdown_tx_http, shutdown_rx_http) = bounded::<()>(1);
     let (shutdown_tx_heartbeat, shutdown_rx_heartbeat) = bounded::<()>(1);
+    refresh_start_of_day(AW_CLIENT.get().expect("AW_CLIENT not initialized"));
     telemetry::start(
         AW_CLIENT.get().expect("AW_CLIENT not initialized"),
         &hostname,
@@ -1141,15 +1174,18 @@ fn start_new_day(hostname: String, shutdown_rx: Receiver<()>, productivity_score
     thread::spawn(move || {
         log::info!("Starting new day notification thread");
 
-        let mut last_day = (Local::now().naive_local() - TIME_OFFSET).date();
+        let mut last_day = (Local::now().naive_local() - day_start_offset()).date();
         log::info!(
             "Starting new day detection with local timezone: {}",
             Local::now().format("%Y-%m-%d %H:%M:%S %z")
         );
 
         loop {
+            if let Some(client) = AW_CLIENT.get() {
+                refresh_start_of_day(client);
+            }
             let now = Local::now();
-            let day = (now.naive_local() - TIME_OFFSET).date();
+            let day = (now.naive_local() - day_start_offset()).date();
             log::debug!(
                 "Checking new day: current local time = {}, day = {}",
                 now.format("%Y-%m-%d %H:%M:%S %z"),
@@ -1992,6 +2028,16 @@ mod tests {
                 .unwrap()
                 .enabled
         );
+    }
+
+    #[test]
+    fn start_of_day_parses_webui_format() {
+        assert_eq!(parse_start_of_day("04:00"), Some(240));
+        assert_eq!(parse_start_of_day("00:00"), Some(0));
+        assert_eq!(parse_start_of_day("05:30:00"), Some(330));
+        assert_eq!(parse_start_of_day("24:00"), None);
+        assert_eq!(parse_start_of_day("4"), None);
+        assert_eq!(parse_start_of_day(""), None);
     }
 
     #[test]
