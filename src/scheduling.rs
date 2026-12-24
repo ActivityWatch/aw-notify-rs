@@ -13,15 +13,23 @@ pub fn to_utc(time: &Zoned) -> Result<DateTime<Utc>> {
 
 /// The logical day `now` belongs to: with the default 04:00 day start, 02:00 is still yesterday.
 pub fn logical_date(now: &Zoned) -> Result<Date> {
-    let offset = crate::day_start_offset().num_minutes().minutes();
-    Ok(now.datetime().checked_sub(offset)?.date())
+    logical_date_at(now, crate::day_start_offset().num_minutes())
+}
+
+fn logical_date_at(now: &Zoned, day_start_minutes: i64) -> Result<Date> {
+    Ok(now
+        .datetime()
+        .checked_sub(day_start_minutes.minutes())?
+        .date())
 }
 
 /// Bounds of the logical day containing `date`, from day start to day start.
 /// Each boundary resolves on its own calendar date, preserving 23/25-hour days.
 pub fn day_bounds(date: &Zoned) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
+    // Read once: the new-day thread can change the setting at any time.
     let minutes = crate::day_start_offset().num_minutes();
-    let start = logical_date(date)?.at((minutes / 60) as i8, (minutes % 60) as i8, 0, 0);
+    let start =
+        logical_date_at(date, minutes)?.at((minutes / 60) as i8, (minutes % 60) as i8, 0, 0);
     let timezone = date.time_zone();
     Ok((
         to_utc(&start.to_zoned(timezone.clone())?)?,

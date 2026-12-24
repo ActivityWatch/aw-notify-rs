@@ -1194,8 +1194,8 @@ fn start_new_day(hostname: String, shutdown_rx: Receiver<()>, productivity_score
                 day
             );
 
-            // Check for new day
-            if day != last_day {
+            // Greet once per date, also when a changed `startOfDay` moves the day back.
+            if day > last_day {
                 match get_active_status(&hostname) {
                     Ok(Some(true)) => {
                         log::info!("New day, sending notification");
