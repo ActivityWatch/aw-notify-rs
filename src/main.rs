@@ -361,6 +361,9 @@ fn run_app(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
+    // Every command needs the day start: one-shot checkins query the logical day too.
+    refresh_start_of_day(&client);
+
     let hostname = get_hostname()
         .map(|h| h.to_string_lossy().to_string())
         .unwrap_or_else(|_| "unknown".to_string());
@@ -433,7 +436,6 @@ fn start_service(hostname: String, config: NotificationConfig) -> Result<()> {
     let (shutdown_tx_monitor, shutdown_rx_monitor) = bounded::<()>(1);
     let (shutdown_tx_http, shutdown_rx_http) = bounded::<()>(1);
     let (shutdown_tx_heartbeat, shutdown_rx_heartbeat) = bounded::<()>(1);
-    refresh_start_of_day(AW_CLIENT.get().expect("AW_CLIENT not initialized"));
     telemetry::start(
         AW_CLIENT.get().expect("AW_CLIENT not initialized"),
         &hostname,
