@@ -819,7 +819,7 @@ fn query_activitywatch(date: Option<DateTime<Utc>>) -> Result<HashMap<String, f6
     let always_active_pattern = get_always_active_pattern(client);
 
     let base_params = QueryParamsBase {
-        bid_browsers: vec![],
+        bid_browsers: get_browser_buckets(client, &hostname),
         classes: get_server_classes(),
         filter_classes: vec![],
         filter_afk: true,
@@ -835,7 +835,7 @@ fn query_activitywatch(date: Option<DateTime<Utc>>) -> Result<HashMap<String, f6
     let query_params = QueryParams::Desktop(desktop_params);
 
     // Generate canonical events query (like old version)
-    let canonical_events = query_params.canonical_events();
+    let canonical_events = canonical_events(&query_params);
 
     // Build the complete query
     let query = format!(
@@ -1461,7 +1461,7 @@ fn get_active_status(hostname: &str) -> Result<Option<bool>> {
     let always_active_pattern = get_always_active_pattern(client);
 
     let base_params = QueryParamsBase {
-        bid_browsers: vec![],
+        bid_browsers: get_browser_buckets(client, hostname),
         classes: get_server_classes(),
         filter_classes: vec![],
         filter_afk: true,
@@ -1477,7 +1477,7 @@ fn get_active_status(hostname: &str) -> Result<Option<bool>> {
     let query_params = QueryParams::Desktop(desktop_params);
 
     // Generate canonical events query
-    let canonical_events = query_params.canonical_events();
+    let canonical_events = canonical_events(&query_params);
 
     // Query the last 3 minutes to check for recent activity
     let now = Local::now().with_timezone(&Utc);
@@ -1806,6 +1806,54 @@ fn normalize_always_active_pattern(pattern: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The host's browser buckets, so audible tabs count as active time like in aw-webui.
+/// Without them the query's `include_audible` has no events to look at.
+fn get_browser_buckets(client: &aw_client_rust::blocking::AwClient, hostname: &str) -> Vec<String> {
+    match client.get_buckets() {
+        Ok(buckets) => select_browser_buckets(
+            buckets
+                .iter()
+                .map(|(id, b)| (id.as_str(), b._type.as_str(), b.hostname.as_str())),
+            hostname,
+        ),
+        Err(e) => {
+            log::warn!("Failed to fetch buckets, audible tabs won't count: {}", e);
+            vec![]
+        }
+    }
+}
+
+/// Pick the browser buckets of `hostname` from `(id, type, hostname)` rows, falling back to
+/// those with an "unknown" host (older aw-watcher-web versions), as aw-webui does.
+fn select_browser_buckets<'a>(
+    buckets: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
+    hostname: &str,
+) -> Vec<String> {
+    let (mut own, mut unknown) = (vec![], vec![]);
+    for (id, bucket_type, host) in buckets {
+        if bucket_type != "web.tab.current" {
+            continue;
+        }
+        if host == hostname {
+            own.push(id.to_string());
+        } else if host == "unknown" {
+            unknown.push(id.to_string());
+        }
+    }
+    let mut selected = if own.is_empty() { unknown } else { own };
+    selected.sort();
+    selected
+}
+
+/// Build the canonical events query. aw-client-rust leaves out the `;` between the blocks of
+/// two browsers, which makes the server reject the whole query, so add it here.
+fn canonical_events(params: &QueryParams) -> String {
+    let block_end = "browser_events = sort_by_timestamp(browser_events)";
+    params
+        .canonical_events()
+        .replace(&format!("{block_end}\n"), &format!("{block_end};\n"))
+}
+
 // Get categorization classes from server with fallback to defaults
 fn get_server_classes() -> Vec<(CategoryId, CategorySpec)> {
     let class_settings = get_server_classes_settings();
@@ -2040,6 +2088,52 @@ mod tests {
         assert_eq!(parse_start_of_day("24:00"), None);
         assert_eq!(parse_start_of_day("4"), None);
         assert_eq!(parse_start_of_day(""), None);
+    }
+
+    #[test]
+    fn browser_buckets_are_those_of_the_host() {
+        let web = "web.tab.current";
+        let rows = [
+            ("aw-watcher-web-firefox_me", web, "me"),
+            ("aw-watcher-web-chrome_me", web, "me"),
+            ("aw-watcher-web-chrome_other", web, "other"),
+            ("aw-watcher-web-chrome", web, "unknown"),
+            ("aw-watcher-window_me", "currentwindow", "me"),
+        ];
+        assert_eq!(
+            select_browser_buckets(rows.into_iter(), "me"),
+            ["aw-watcher-web-chrome_me", "aw-watcher-web-firefox_me"]
+        );
+        assert_eq!(
+            select_browser_buckets(rows.into_iter(), "new-host"),
+            ["aw-watcher-web-chrome"]
+        );
+    }
+
+    #[test]
+    fn query_with_two_browsers_separates_every_statement() {
+        let query = canonical_events(&QueryParams::Desktop(DesktopQueryParams {
+            base: QueryParamsBase {
+                bid_browsers: vec![
+                    "aw-watcher-web-chrome_me".to_string(),
+                    "aw-watcher-web-firefox_me".to_string(),
+                ],
+                classes: vec![],
+                filter_classes: vec![],
+                filter_afk: true,
+                include_audible: true,
+            },
+            bid_window: "aw-watcher-window_me".to_string(),
+            bid_afk: "aw-watcher-afk_me".to_string(),
+            always_active_pattern: None,
+        }));
+        assert!(query.contains("not_afk = period_union(not_afk, audible_events)"));
+        for statement in query.split(';') {
+            assert!(
+                statement.matches(" = ").count() <= 1,
+                "missing separator in: {statement}"
+            );
+        }
     }
 
     #[test]
