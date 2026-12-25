@@ -1205,8 +1205,7 @@ fn start_new_day(hostname: String, shutdown_rx: Receiver<()>, productivity_score
                 day
             );
 
-            // Greet once per date, also when a changed `startOfDay` moves the day back.
-            if day > last_day {
+            if is_new_day(day, last_day) {
                 match get_active_status(&hostname) {
                     Ok(Some(true)) => {
                         log::info!("New day, sending notification");
@@ -1264,6 +1263,12 @@ fn start_new_day(hostname: String, shutdown_rx: Receiver<()>, productivity_score
 
         log::info!("New day notification thread stopped");
     });
+}
+
+/// Greet once per date, also when a later `startOfDay` moves the day back by one.
+/// A larger step back is a corrected clock, and counts as a new day.
+fn is_new_day(day: chrono::NaiveDate, last_day: chrono::NaiveDate) -> bool {
+    day != last_day && day.succ_opt() != Some(last_day)
 }
 
 /// Calculate polling interval for new day detection
@@ -2310,6 +2315,15 @@ mod tests {
             Duration::hours(1),
             "the 1h threshold should fire again on day 2"
         );
+    }
+
+    #[test]
+    fn new_day_greets_once_per_date() {
+        let day = |d| chrono::NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        assert!(is_new_day(day(25), day(24)));
+        assert!(!is_new_day(day(25), day(25)));
+        assert!(!is_new_day(day(24), day(25)));
+        assert!(is_new_day(day(10), day(25)));
     }
 
     #[test]
