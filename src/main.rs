@@ -561,12 +561,19 @@ impl CategoryAlert {
 
     /// Start a new logical day afresh. update() only overwrites time_spent when
     /// today's query lists the category, so yesterday's total is cleared here too.
-    fn set_day(&mut self, day: JiffDate) {
+    ///
+    /// Returns false when `day` is the one before the current day: a later `startOfDay`
+    /// moved the boundary back. That day's alerts already fired, so wait until it is over.
+    fn set_day(&mut self, day: JiffDate) -> bool {
+        if self.day.is_some() && self.day == day.tomorrow().ok() {
+            return false;
+        }
         if self.day != Some(day) {
             self.day = Some(day);
             self.max_triggered = Duration::zero();
             self.time_spent = Duration::zero();
         }
+        true
     }
 
     fn thresholds_untriggered(&self) -> Vec<Duration> {
@@ -599,7 +606,11 @@ impl CategoryAlert {
 
     fn update(&mut self) {
         match scheduling::logical_date(&Zoned::now()) {
-            Ok(day) => self.set_day(day),
+            Ok(day) => {
+                if !self.set_day(day) {
+                    return;
+                }
+            }
             Err(error) => log::error!("Unable to determine today for {}: {}", self.category, error),
         }
         let now = Local::now();
@@ -2299,6 +2310,22 @@ mod tests {
             Duration::hours(1),
             "the 1h threshold should fire again on day 2"
         );
+    }
+
+    #[test]
+    fn later_start_of_day_does_not_refire_alerts() {
+        let (mut alert, day) = alert_after_long_day();
+
+        // The boundary moves back into the previous day, then passes again.
+        for date in [day.yesterday().unwrap(), day] {
+            assert_eq!(alert.set_day(date), date == day);
+            assert_eq!(alert.day, Some(day));
+            assert_eq!(alert.max_triggered, Duration::hours(2));
+        }
+
+        // A clock corrected by more than a day still starts afresh.
+        assert!(alert.set_day(jiff::civil::date(2025, 6, 1)));
+        assert_eq!(alert.max_triggered, Duration::zero());
     }
 
     #[test]
