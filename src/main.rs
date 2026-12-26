@@ -20,7 +20,7 @@ use std::cmp::Ordering as cmpOrdering;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time;
@@ -67,7 +67,39 @@ type ClassesCacheValue = (DateTime<Utc>, Vec<ClassSetting>);
 static CLASSES_CACHE: Lazy<DashMap<String, ClassesCacheValue>> = Lazy::new(DashMap::new);
 
 // Constants (matching Python exactly)
-const TIME_OFFSET: Duration = Duration::hours(4);
+/// Start of the logical day in minutes after midnight, from the server's
+/// `startOfDay` setting (the one aw-webui uses). Defaults to 04:00.
+const DEFAULT_DAY_START_MINUTES: i64 = 4 * 60;
+static DAY_START_MINUTES: AtomicI64 = AtomicI64::new(DEFAULT_DAY_START_MINUTES);
+
+fn day_start_offset() -> Duration {
+    Duration::minutes(DAY_START_MINUTES.load(Ordering::Relaxed))
+}
+
+/// Parse aw-webui's `startOfDay` ("HH:MM", optionally ":SS") into minutes after midnight.
+fn parse_start_of_day(value: &str) -> Option<i64> {
+    let mut parts = value.trim().split(':');
+    let hours: i64 = parts.next()?.parse().ok()?;
+    let minutes: i64 = parts.next()?.parse().ok()?;
+    ((0..24).contains(&hours) && (0..60).contains(&minutes)).then_some(hours * 60 + minutes)
+}
+
+/// Refresh the day start from the server, keeping the current value on error.
+fn refresh_start_of_day(client: &aw_client_rust::blocking::AwClient) {
+    match client.get_setting("startOfDay") {
+        Ok(v) => match v.as_str().and_then(parse_start_of_day) {
+            Some(minutes) => {
+                let old = DAY_START_MINUTES.swap(minutes, Ordering::Relaxed);
+                if old != minutes {
+                    log::info!("Day starts at {:02}:{:02}", minutes / 60, minutes % 60);
+                }
+            }
+            None if v.is_null() => {}
+            None => log::warn!("Ignoring invalid startOfDay setting: {}", v),
+        },
+        Err(e) => log::warn!("Failed to fetch startOfDay: {}", e),
+    }
+}
 const CACHE_TTL_SECONDS: i64 = 60;
 
 /// Category aggregation mode
@@ -329,6 +361,9 @@ fn run_app(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
+    // Every command needs the day start: one-shot checkins query the logical day too.
+    refresh_start_of_day(&client);
+
     let hostname = get_hostname()
         .map(|h| h.to_string_lossy().to_string())
         .unwrap_or_else(|_| "unknown".to_string());
@@ -526,12 +561,19 @@ impl CategoryAlert {
 
     /// Start a new logical day afresh. update() only overwrites time_spent when
     /// today's query lists the category, so yesterday's total is cleared here too.
-    fn set_day(&mut self, day: JiffDate) {
+    ///
+    /// Returns false when `day` is the one before the current day: a later `startOfDay`
+    /// moved the boundary back. That day's alerts already fired, so wait until it is over.
+    fn set_day(&mut self, day: JiffDate) -> bool {
+        if self.day.is_some() && self.day == day.tomorrow().ok() {
+            return false;
+        }
         if self.day != Some(day) {
             self.day = Some(day);
             self.max_triggered = Duration::zero();
             self.time_spent = Duration::zero();
         }
+        true
     }
 
     fn thresholds_untriggered(&self) -> Vec<Duration> {
@@ -564,7 +606,11 @@ impl CategoryAlert {
 
     fn update(&mut self) {
         match scheduling::logical_date(&Zoned::now()) {
-            Ok(day) => self.set_day(day),
+            Ok(day) => {
+                if !self.set_day(day) {
+                    return;
+                }
+            }
             Err(error) => log::error!("Unable to determine today for {}: {}", self.category, error),
         }
         let now = Local::now();
@@ -784,7 +830,7 @@ fn query_activitywatch(date: Option<DateTime<Utc>>) -> Result<HashMap<String, f6
     let always_active_pattern = get_always_active_pattern(client);
 
     let base_params = QueryParamsBase {
-        bid_browsers: vec![],
+        bid_browsers: get_browser_buckets(client, &hostname),
         classes: get_server_classes(),
         filter_classes: vec![],
         filter_afk: true,
@@ -800,7 +846,7 @@ fn query_activitywatch(date: Option<DateTime<Utc>>) -> Result<HashMap<String, f6
     let query_params = QueryParams::Desktop(desktop_params);
 
     // Generate canonical events query (like old version)
-    let canonical_events = query_params.canonical_events();
+    let canonical_events = canonical_events(&query_params);
 
     // Build the complete query
     let query = format!(
@@ -1141,23 +1187,25 @@ fn start_new_day(hostname: String, shutdown_rx: Receiver<()>, productivity_score
     thread::spawn(move || {
         log::info!("Starting new day notification thread");
 
-        let mut last_day = (Local::now().naive_local() - TIME_OFFSET).date();
+        let mut last_day = (Local::now().naive_local() - day_start_offset()).date();
         log::info!(
             "Starting new day detection with local timezone: {}",
             Local::now().format("%Y-%m-%d %H:%M:%S %z")
         );
 
         loop {
+            if let Some(client) = AW_CLIENT.get() {
+                refresh_start_of_day(client);
+            }
             let now = Local::now();
-            let day = (now.naive_local() - TIME_OFFSET).date();
+            let day = (now.naive_local() - day_start_offset()).date();
             log::debug!(
                 "Checking new day: current local time = {}, day = {}",
                 now.format("%Y-%m-%d %H:%M:%S %z"),
                 day
             );
 
-            // Check for new day
-            if day != last_day {
+            if is_new_day(day, last_day) {
                 match get_active_status(&hostname) {
                     Ok(Some(true)) => {
                         log::info!("New day, sending notification");
@@ -1215,6 +1263,12 @@ fn start_new_day(hostname: String, shutdown_rx: Receiver<()>, productivity_score
 
         log::info!("New day notification thread stopped");
     });
+}
+
+/// Greet once per date, also when a later `startOfDay` moves the day back by one.
+/// A larger step back is a corrected clock, and counts as a new day.
+fn is_new_day(day: chrono::NaiveDate, last_day: chrono::NaiveDate) -> bool {
+    day != last_day && day.succ_opt() != Some(last_day)
 }
 
 /// Calculate polling interval for new day detection
@@ -1423,7 +1477,7 @@ fn get_active_status(hostname: &str) -> Result<Option<bool>> {
     let always_active_pattern = get_always_active_pattern(client);
 
     let base_params = QueryParamsBase {
-        bid_browsers: vec![],
+        bid_browsers: get_browser_buckets(client, hostname),
         classes: get_server_classes(),
         filter_classes: vec![],
         filter_afk: true,
@@ -1439,7 +1493,7 @@ fn get_active_status(hostname: &str) -> Result<Option<bool>> {
     let query_params = QueryParams::Desktop(desktop_params);
 
     // Generate canonical events query
-    let canonical_events = query_params.canonical_events();
+    let canonical_events = canonical_events(&query_params);
 
     // Query the last 3 minutes to check for recent activity
     let now = Local::now().with_timezone(&Utc);
@@ -1768,6 +1822,54 @@ fn normalize_always_active_pattern(pattern: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The host's browser buckets, so audible tabs count as active time like in aw-webui.
+/// Without them the query's `include_audible` has no events to look at.
+fn get_browser_buckets(client: &aw_client_rust::blocking::AwClient, hostname: &str) -> Vec<String> {
+    match client.get_buckets() {
+        Ok(buckets) => select_browser_buckets(
+            buckets
+                .iter()
+                .map(|(id, b)| (id.as_str(), b._type.as_str(), b.hostname.as_str())),
+            hostname,
+        ),
+        Err(e) => {
+            log::warn!("Failed to fetch buckets, audible tabs won't count: {}", e);
+            vec![]
+        }
+    }
+}
+
+/// Pick the browser buckets of `hostname` from `(id, type, hostname)` rows, falling back to
+/// those with an "unknown" host (older aw-watcher-web versions), as aw-webui does.
+fn select_browser_buckets<'a>(
+    buckets: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
+    hostname: &str,
+) -> Vec<String> {
+    let (mut own, mut unknown) = (vec![], vec![]);
+    for (id, bucket_type, host) in buckets {
+        if bucket_type != "web.tab.current" {
+            continue;
+        }
+        if host == hostname {
+            own.push(id.to_string());
+        } else if host == "unknown" {
+            unknown.push(id.to_string());
+        }
+    }
+    let mut selected = if own.is_empty() { unknown } else { own };
+    selected.sort();
+    selected
+}
+
+/// Build the canonical events query. aw-client-rust leaves out the `;` between the blocks of
+/// two browsers, which makes the server reject the whole query, so add it here.
+fn canonical_events(params: &QueryParams) -> String {
+    let block_end = "browser_events = sort_by_timestamp(browser_events)";
+    params
+        .canonical_events()
+        .replace(&format!("{block_end}\n"), &format!("{block_end};\n"))
+}
+
 // Get categorization classes from server with fallback to defaults
 fn get_server_classes() -> Vec<(CategoryId, CategorySpec)> {
     let class_settings = get_server_classes_settings();
@@ -1995,6 +2097,62 @@ mod tests {
     }
 
     #[test]
+    fn start_of_day_parses_webui_format() {
+        assert_eq!(parse_start_of_day("04:00"), Some(240));
+        assert_eq!(parse_start_of_day("00:00"), Some(0));
+        assert_eq!(parse_start_of_day("05:30:00"), Some(330));
+        assert_eq!(parse_start_of_day("24:00"), None);
+        assert_eq!(parse_start_of_day("4"), None);
+        assert_eq!(parse_start_of_day(""), None);
+    }
+
+    #[test]
+    fn browser_buckets_are_those_of_the_host() {
+        let web = "web.tab.current";
+        let rows = [
+            ("aw-watcher-web-firefox_me", web, "me"),
+            ("aw-watcher-web-chrome_me", web, "me"),
+            ("aw-watcher-web-chrome_other", web, "other"),
+            ("aw-watcher-web-chrome", web, "unknown"),
+            ("aw-watcher-window_me", "currentwindow", "me"),
+        ];
+        assert_eq!(
+            select_browser_buckets(rows.into_iter(), "me"),
+            ["aw-watcher-web-chrome_me", "aw-watcher-web-firefox_me"]
+        );
+        assert_eq!(
+            select_browser_buckets(rows.into_iter(), "new-host"),
+            ["aw-watcher-web-chrome"]
+        );
+    }
+
+    #[test]
+    fn query_with_two_browsers_separates_every_statement() {
+        let query = canonical_events(&QueryParams::Desktop(DesktopQueryParams {
+            base: QueryParamsBase {
+                bid_browsers: vec![
+                    "aw-watcher-web-chrome_me".to_string(),
+                    "aw-watcher-web-firefox_me".to_string(),
+                ],
+                classes: vec![],
+                filter_classes: vec![],
+                filter_afk: true,
+                include_audible: true,
+            },
+            bid_window: "aw-watcher-window_me".to_string(),
+            bid_afk: "aw-watcher-afk_me".to_string(),
+            always_active_pattern: None,
+        }));
+        assert!(query.contains("not_afk = period_union(not_afk, audible_events)"));
+        for statement in query.split(';') {
+            assert!(
+                statement.matches(" = ").count() <= 1,
+                "missing separator in: {statement}"
+            );
+        }
+    }
+
+    #[test]
     fn blank_always_active_pattern_is_unset() {
         assert_eq!(normalize_always_active_pattern(None), None);
         assert_eq!(normalize_always_active_pattern(Some("")), None);
@@ -2157,6 +2315,31 @@ mod tests {
             Duration::hours(1),
             "the 1h threshold should fire again on day 2"
         );
+    }
+
+    #[test]
+    fn new_day_greets_once_per_date() {
+        let day = |d| chrono::NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        assert!(is_new_day(day(25), day(24)));
+        assert!(!is_new_day(day(25), day(25)));
+        assert!(!is_new_day(day(24), day(25)));
+        assert!(is_new_day(day(10), day(25)));
+    }
+
+    #[test]
+    fn later_start_of_day_does_not_refire_alerts() {
+        let (mut alert, day) = alert_after_long_day();
+
+        // The boundary moves back into the previous day, then passes again.
+        for date in [day.yesterday().unwrap(), day] {
+            assert_eq!(alert.set_day(date), date == day);
+            assert_eq!(alert.day, Some(day));
+            assert_eq!(alert.max_triggered, Duration::hours(2));
+        }
+
+        // A clock corrected by more than a day still starts afresh.
+        assert!(alert.set_day(jiff::civil::date(2025, 6, 1)));
+        assert_eq!(alert.max_triggered, Duration::zero());
     }
 
     #[test]
