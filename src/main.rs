@@ -138,6 +138,9 @@ impl Default for AlertConfig {
 #[serde(default)]
 pub struct NotificationConfig {
     pub enabled: bool,
+    // Left out when empty: `alerts = []` in the generated config file would make
+    // adding an `[[alerts]]` section below it a TOML error.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub alerts: Vec<AlertConfig>,
     pub hourly_checkins: bool,
     pub new_day_greetings: bool,
@@ -150,33 +153,9 @@ impl Default for NotificationConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            alerts: vec![
-                AlertConfig {
-                    category: "All".to_string(),
-                    label: Some("All".to_string()),
-                    thresholds_minutes: vec![60, 120, 240, 360, 480], // 1h, 2h, 4h, 6h, 8h
-                    positive: false,
-                },
-                AlertConfig {
-                    category: "Media > Social Media".to_string(),
-                    label: Some("🐦 Social Media".to_string()),
-                    thresholds_minutes: vec![15, 30, 60], // 15min, 30min, 1h
-                    positive: false,
-                },
-                AlertConfig {
-                    category: "Media".to_string(),
-                    label: Some("📺 Media".to_string()),
-                    thresholds_minutes: vec![30, 60, 120, 240], // 30min, 1h, 2h, 4h
-                    positive: false,
-                },
-                AlertConfig {
-                    category: "Work".to_string(),
-                    label: Some("💼 Work".to_string()),
-                    thresholds_minutes: vec![15, 30, 60, 120, 240], // 15min, 30min, 1h, 2h, 4h
-                    positive: true,
-                },
-            ],
-            hourly_checkins: true,
+            // No reminders until the user picks them (ActivityWatch/activitywatch#1435).
+            alerts: Vec::new(),
+            hourly_checkins: false,
             new_day_greetings: true,
             server_monitoring: true,
             productivity_score: true,
@@ -275,11 +254,32 @@ fn load_config(custom_path: Option<std::path::PathBuf>) -> Result<NotificationCo
     Ok(config)
 }
 
+/// Parse the server setting, taking the keys it doesn't have from the local config.
+///
+/// The tray toggle of aw-qt and aw-tauri stores only `enabled`. The local file then says
+/// which reminders the user has: files generated before reminders became opt-in list the
+/// earlier defaults, so those users keep them, and edits to the file are respected.
+///
+/// `enabled` itself never comes from the local file once the server has a setting.
+fn with_local_fallback(
+    server: serde_json::Value,
+    local: &NotificationConfig,
+) -> serde_json::Result<NotificationConfig> {
+    let serde_json::Value::Object(server) = server else {
+        return serde_json::from_value(server);
+    };
+    let mut merged = serde_json::to_value(local)?;
+    merged["enabled"] = false.into();
+    for (key, value) in server {
+        merged[key] = value;
+    }
+    serde_json::from_value(merged)
+}
+
 /// Try to read `NotificationConfig` from the ActivityWatch settings API (`/api/0/settings/aw-notify`).
 ///
-/// On success, the server config **replaces** the local TOML wholesale (all-or-nothing).
-/// Unset fields fall back to their `Default` values, not to the local TOML. This is
-/// intentional: the server config is the authoritative complete config, not a patch.
+/// On success, every key the server has wins over the local TOML; see [`with_local_fallback`]
+/// for the keys it doesn't have.
 ///
 /// On any failure (key absent / null response, server unreachable after the
 /// startup readiness check, malformed JSON), the local config is returned
@@ -293,7 +293,7 @@ fn try_load_server_config(
             log::debug!("No aw-notify config on server (using local TOML)");
             local
         }
-        Ok(value) => match serde_json::from_value::<NotificationConfig>(value) {
+        Ok(value) => match with_local_fallback(value, &local) {
             Ok(server_config) => {
                 log::info!(
                     "Loaded configuration from ActivityWatch settings API (overrides local TOML)"
@@ -2225,6 +2225,59 @@ mod tests {
         let defaults = NotificationConfig::default();
         assert_eq!(cfg.hourly_checkins, defaults.hourly_checkins);
         assert_eq!(cfg.http_port, defaults.http_port);
+    }
+
+    #[test]
+    fn defaults_have_no_reminders_the_user_did_not_choose() {
+        let cfg = NotificationConfig::default();
+        assert!(cfg.alerts.is_empty());
+        assert!(!cfg.hourly_checkins);
+        assert!(cfg.new_day_greetings);
+        assert!(cfg.server_monitoring);
+    }
+
+    #[test]
+    fn generated_config_accepts_an_added_alert() {
+        let generated = toml::to_string_pretty(&NotificationConfig::default()).unwrap();
+        let edited = format!(
+            "{generated}\n[[alerts]]\ncategory = \"Media\"\nthresholds_minutes = [45]\npositive = false\n"
+        );
+        let cfg: NotificationConfig = toml::from_str(&edited).unwrap();
+        assert_eq!(cfg.alerts[0].thresholds_minutes, vec![45]);
+    }
+
+    /// What the tray toggle stores must not drop the reminders of the local file.
+    #[test]
+    fn enabled_only_server_setting_keeps_local_reminders() {
+        let local = NotificationConfig {
+            alerts: vec![make_alert("Work", vec![30, 60])],
+            hourly_checkins: true,
+            server_monitoring: false,
+            ..Default::default()
+        };
+        let cfg = with_local_fallback(serde_json::json!({ "enabled": true }), &local).unwrap();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.alerts[0].thresholds_minutes, vec![30, 60]);
+        assert!(cfg.hourly_checkins);
+        assert!(!cfg.server_monitoring);
+    }
+
+    #[test]
+    fn server_keys_win_over_local_ones() {
+        let local = NotificationConfig {
+            enabled: true,
+            alerts: vec![make_alert("Work", vec![30, 60])],
+            hourly_checkins: true,
+            ..Default::default()
+        };
+        // An empty list is a choice, not a missing key.
+        let server = serde_json::json!({ "alerts": [], "hourly_checkins": false });
+        let cfg = with_local_fallback(server, &local).unwrap();
+        assert!(cfg.alerts.is_empty());
+        assert!(!cfg.hourly_checkins);
+        // Opting in locally does not count once the server has a setting.
+        assert!(!cfg.enabled);
+        assert!(with_local_fallback(serde_json::json!({ "alerts": "bad" }), &local).is_err());
     }
 
     #[test]

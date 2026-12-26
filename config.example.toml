@@ -1,5 +1,6 @@
 # Notifications are opt-in, including manual checkins and output-only mode.
-# Server /api/0/settings/aw-notify replaces this file when present.
+# Keys in the server setting /api/0/settings/aw-notify win over this file.
+# Once that setting exists, `enabled` is read only from there.
 enabled = false
 
 # aw-notify-rs Configuration File
@@ -13,7 +14,7 @@ enabled = false
 # The configuration file is created automatically on first run.
 
 # Enable or disable hourly activity summaries
-hourly_checkins = true
+hourly_checkins = false
 
 # Enable or disable new day greeting notifications
 new_day_greetings = true
@@ -31,30 +32,14 @@ productivity_score = true
 http_port = 0
 
 # Category alerts configuration
-# Each alert monitors a specific category and sends notifications when thresholds are reached
-[[alerts]]
-category = "All"                                    # Category to monitor (must match ActivityWatch categories)
-label = "All"                                       # Display name in notifications
-thresholds_minutes = [60, 120, 240, 360, 480]     # Thresholds: 1h, 2h, 4h, 6h, 8h
-positive = false                                    # false = "Time spent" warnings, true = "Goal reached" achievements
-
-[[alerts]]
-category = "Twitter"
-label = "🐦 Twitter"
-thresholds_minutes = [15, 30, 60]                  # 15min, 30min, 1h warnings
-positive = false
-
-[[alerts]]
-category = "Youtube"
-label = "📺 Youtube"
-thresholds_minutes = [15, 30, 60]                  # 15min, 30min, 1h warnings
-positive = false
-
-[[alerts]]
-category = "Work"
-label = "💼 Work"
-thresholds_minutes = [15, 30, 60, 120, 240]       # 15min, 30min, 1h, 2h, 4h achievements
-positive = true                                     # Show as "Goal reached!" instead of warnings
+# There are no alerts by default: add one for each reminder you want.
+# Each alert monitors a specific category and sends notifications when thresholds are reached.
+# Start with one category and one daily limit:
+# [[alerts]]
+# category = "Media"          # Category to monitor (must match ActivityWatch categories, "All" = total time)
+# label = "📺 Media"          # Display name in notifications
+# thresholds_minutes = [45]   # Notify once, after 45 minutes in a day
+# positive = false            # false = "Time spent", true = "Goal reached!"
 
 # Example: Social Media Alert
 # [[alerts]]
