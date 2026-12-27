@@ -52,7 +52,8 @@ server setting exists, its keys win over the local file and `enabled` is read
 only from it: a missing server `enabled` key means false even if the local file
 says true. Other keys the server setting does not have, such as `alerts` after
 only the tray toggle was used, come from the local file. The whole local file is
-used when the server setting is absent, unreadable, or malformed.
+used when the server setting is absent, unreadable, or malformed; if a malformed
+setting is an object, `enabled` is still read from it.
 
 There are no category alerts and no hourly check-ins until you choose them, in
 the web UI under Settings > Notifications or in the configuration file. Files
@@ -446,12 +447,9 @@ positive = false
 
 ### Default Configuration
 
-If no configuration file is found, the application uses these default alerts:
-
-- **All activities**: 1h, 2h, 4h, 6h, 8h notifications
-- **Twitter**: 15min, 30min, 1h warnings
-- **YouTube**: 15min, 30min, 1h warnings
-- **Work**: 15min, 30min, 1h, 2h, 4h achievements (shown as "Goal reached!")
+If no configuration file is found, there are no category alerts and no hourly
+check-ins. Once notifications are enabled, the new day greeting, the
+productivity score and the server status messages are on.
 
 ## Documentation
 

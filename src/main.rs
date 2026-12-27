@@ -276,14 +276,29 @@ fn with_local_fallback(
     serde_json::from_value(merged)
 }
 
+/// The local config, for a server setting that can't be read as a whole. Its `enabled`
+/// still counts, so one bad key can't turn notifications on for someone who turned them off.
+fn local_for_malformed(
+    server: &serde_json::Value,
+    local: NotificationConfig,
+) -> NotificationConfig {
+    match server {
+        serde_json::Value::Object(server) => NotificationConfig {
+            enabled: server.get("enabled").and_then(|v| v.as_bool()) == Some(true),
+            ..local
+        },
+        _ => local,
+    }
+}
+
 /// Try to read `NotificationConfig` from the ActivityWatch settings API (`/api/0/settings/aw-notify`).
 ///
 /// On success, every key the server has wins over the local TOML; see [`with_local_fallback`]
 /// for the keys it doesn't have.
 ///
 /// On any failure (key absent / null response, server unreachable after the
-/// startup readiness check, malformed JSON), the local config is returned
-/// unchanged.
+/// startup readiness check, malformed JSON), the local config is used; see
+/// [`local_for_malformed`] for `enabled` in the last case.
 fn try_load_server_config(
     client: &aw_client_rust::blocking::AwClient,
     local: NotificationConfig,
@@ -293,7 +308,7 @@ fn try_load_server_config(
             log::debug!("No aw-notify config on server (using local TOML)");
             local
         }
-        Ok(value) => match with_local_fallback(value, &local) {
+        Ok(value) => match with_local_fallback(value.clone(), &local) {
             Ok(server_config) => {
                 log::info!(
                     "Loaded configuration from ActivityWatch settings API (overrides local TOML)"
@@ -305,7 +320,7 @@ fn try_load_server_config(
                     "Server aw-notify config is malformed, falling back to local config: {}",
                     e
                 );
-                local
+                local_for_malformed(&value, local)
             }
         },
         Err(e) => {
@@ -684,14 +699,8 @@ impl CategoryAlert {
 fn threshold_alerts(shutdown_rx: Receiver<()>, alert_configs: Vec<AlertConfig>) -> Result<()> {
     log::info!("Starting threshold alerts monitoring...");
 
-    if alert_configs.is_empty() {
-        log::info!("No alerts configured, threshold monitoring disabled");
-        // Still wait for shutdown signal
-        let _ = shutdown_rx.recv();
-        return Ok(());
-    }
-
-    // Create alerts from configuration
+    // Create alerts from configuration. Without any, the loop below still runs: it
+    // refreshes the lease heartbeat.
     let mut alerts: Vec<CategoryAlert> = alert_configs
         .into_iter()
         .map(|config| {
@@ -2278,6 +2287,28 @@ mod tests {
         // Opting in locally does not count once the server has a setting.
         assert!(!cfg.enabled);
         assert!(with_local_fallback(serde_json::json!({ "alerts": "bad" }), &local).is_err());
+    }
+
+    #[test]
+    fn malformed_server_setting_cannot_turn_notifications_on() {
+        let local = || NotificationConfig {
+            enabled: true,
+            alerts: vec![make_alert("Work", vec![30])],
+            ..Default::default()
+        };
+        for (server, enabled) in [
+            (
+                serde_json::json!({ "enabled": false, "alerts": null }),
+                false,
+            ),
+            (serde_json::json!({ "alerts": null }), false),
+            (serde_json::json!({ "enabled": true, "alerts": null }), true),
+        ] {
+            assert!(with_local_fallback(server.clone(), &local()).is_err());
+            let cfg = local_for_malformed(&server, local());
+            assert_eq!(cfg.enabled, enabled, "{server}");
+            assert_eq!(cfg.alerts.len(), 1);
+        }
     }
 
     #[test]
