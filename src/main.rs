@@ -554,6 +554,16 @@ fn start_service(hostname: String, config: NotificationConfig) -> Result<()> {
 }
 
 // CategoryAlert struct (exact copy of Python's CategoryAlert logic)
+/// Limits that earlier versions wrote to config files and settings. Nobody chose them,
+/// so their text must not say "You set".
+const EARLIER_DEFAULT_LIMITS: &[(&str, &[i64])] = &[
+    ("All", &[60, 120, 240, 360, 480]),
+    ("Media > Social Media", &[15, 30, 60]),
+    ("Media", &[30, 60, 120, 240]),
+    ("Twitter", &[15, 30, 60]),
+    ("Youtube", &[15, 30, 60]),
+];
+
 struct CategoryAlert {
     category: String,
     label: String,
@@ -665,6 +675,30 @@ impl CategoryAlert {
         }
     }
 
+    fn is_earlier_default(&self) -> bool {
+        EARLIER_DEFAULT_LIMITS.iter().any(|(category, minutes)| {
+            self.category == *category
+                && self
+                    .thresholds
+                    .iter()
+                    .map(Duration::num_minutes)
+                    .eq(minutes.iter().copied())
+        })
+    }
+
+    fn threshold_message(&self, threshold: Duration) -> String {
+        if !self.positive && !self.is_earlier_default() {
+            return self.limit_message(threshold);
+        }
+        let threshold_str = to_hms(threshold);
+        let spent_str = to_hms(self.time_spent);
+        if threshold_str != spent_str {
+            format!("{}: {}  ({})", self.label, threshold_str, spent_str)
+        } else {
+            format!("{}: {}", self.label, threshold_str)
+        }
+    }
+
     fn limit_message(&self, threshold: Duration) -> String {
         format!(
             "You set a {}-minute limit for {}. You're at {} minutes.",
@@ -685,21 +719,12 @@ impl CategoryAlert {
                 self.max_triggered = threshold;
 
                 if !silent {
-                    let threshold_str = to_hms(threshold);
-                    let spent_str = to_hms(self.time_spent);
-
                     let title = if self.positive {
                         "Goal reached!"
                     } else {
                         "Time spent"
                     };
-                    let message = if !self.positive {
-                        self.limit_message(threshold)
-                    } else if threshold_str != spent_str {
-                        format!("{}: {}  ({})", self.label, threshold_str, spent_str)
-                    } else {
-                        format!("{}: {}", self.label, threshold_str)
-                    };
+                    let message = self.threshold_message(threshold);
 
                     if let Err(e) = notify(AlertType::Threshold, title, &message) {
                         log::error!("Failed to send notification: {}", e);
@@ -2286,6 +2311,24 @@ mod tests {
         assert!(alert.thresholds_untriggered().is_empty());
         alert.check(true);
         assert!(alert.thresholds_untriggered().is_empty());
+    }
+
+    #[test]
+    fn limits_from_earlier_defaults_do_not_claim_the_user_set_them() {
+        let minutes = |list: &[i64]| list.iter().map(|m| Duration::minutes(*m)).collect();
+        for (category, list) in EARLIER_DEFAULT_LIMITS {
+            let mut alert = CategoryAlert::new(category, minutes(list), None, false);
+            alert.time_spent = Duration::minutes(65);
+            let message = alert.threshold_message(Duration::minutes(60));
+            assert_eq!(message, format!("{category}: 1h  (1h 5m)"));
+        }
+        // The suggestion, or a list the user changed, is their own limit.
+        for list in [&[45][..], &[30, 60][..]] {
+            let mut alert = CategoryAlert::new("Media", minutes(list), None, false);
+            alert.time_spent = Duration::minutes(65);
+            let message = alert.threshold_message(Duration::minutes(list[0]));
+            assert!(message.starts_with("You set a "), "{message}");
+        }
     }
 
     #[test]
