@@ -7,6 +7,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -16,6 +17,8 @@ from test_opt_in import BINARY, QUIET_CONFIG
 class SaveMonitorTests(unittest.TestCase):
     def test_failure_then_sustained_recovery(self):
         polls = []
+        recovered = threading.Event()
+        output = []
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_args):
@@ -27,6 +30,10 @@ class SaveMonitorTests(unittest.TestCase):
                     # then fail twice, recover briefly, fail, and recover twice.
                     statuses = [None, True, True, False, True, False, False]
                     index = len(polls)
+                    if index == 0:
+                        # Reproduce startup taking longer than the old test's
+                        # three-second margin before its fixed shutdown time.
+                        time.sleep(4)
                     polls.append(index)
                     value = {
                         "hostname": "h",
@@ -81,12 +88,28 @@ class SaveMonitorTests(unittest.TestCase):
                     text=True,
                     env=dict(os.environ, XDG_CACHE_HOME=temp),
                 )
-                # No accelerated clock or reimplementation of the monitor.
-                threading.Event().wait(53)
+
+                def read_output():
+                    for line in process.stdout:
+                        output.append(line)
+                        if json.loads(line)["title"] == "Activity Saved Again":
+                            recovered.set()
+
+                reader = threading.Thread(target=read_output, daemon=True)
+                reader.start()
+                # Wait for delivery, not a deadline measured before startup.
+                # The upper bound still fails a monitor that never recovers.
+                delivered = recovered.wait(90)
                 process.send_signal(signal.SIGINT)
-                stdout, stderr = process.communicate(timeout=5)
+                process.wait(timeout=5)
+                reader.join(timeout=5)
+                self.assertFalse(reader.is_alive())
+                stderr = process.stderr.read()
+                process.stdout.close()
+                process.stderr.close()
+                self.assertTrue(delivered, stderr)
                 self.assertEqual(process.returncode, 0, stderr)
-                titles = [json.loads(line)["title"] for line in stdout.splitlines()]
+                titles = [json.loads(line)["title"] for line in output]
                 save_titles = [
                     title
                     for title in titles
