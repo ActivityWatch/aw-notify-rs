@@ -539,7 +539,7 @@ duration**, because unchanged heartbeats merge. A 15-second freshness threshold
 allows a missed pulse. Freshness reports process liveness, not successful queries
 or proof that a human saw a notification.
 
-Each event starts with zero duration and has this data shape (all six alert types
+Each event starts with zero duration and has this data shape (all seven alert types
 are always present):
 
 ```json
@@ -550,6 +550,7 @@ are always present):
   "output_only": false,
   "counts": {
     "threshold": {"shown": 0, "forwarded": 0, "dismissed": null},
+    "break": {"shown": 0, "forwarded": 0, "dismissed": null},
     "checkin": {"shown": 0, "forwarded": 0, "dismissed": null},
     "productivity_score": {"shown": 0, "forwarded": 0, "dismissed": null},
     "new_day": {"shown": 0, "forwarded": 0, "dismissed": null},
@@ -571,7 +572,7 @@ are always present):
 - Counts are cumulative within `session_started` and reset on process restart,
   not at midnight. Do not sum snapshots; compare deltas within the same session.
   A process killed before its next heartbeat may lose its final counter updates.
-- Types group category thresholds, time checkins (including startup summaries),
+- Types group category thresholds, break reminders, time checkins (including startup summaries),
   productivity scores, new-day greetings, server availability changes, and HTTP
   requests respectively. Titles, message bodies, and caller names are not stored
   in this bucket.

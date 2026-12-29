@@ -14,6 +14,10 @@ use crate::telemetry::AlertType;
 const POLL_INTERVAL: time::Duration = time::Duration::from_secs(10);
 /// How far back a look goes at most: the first one, and one after an outage.
 const MAX_LOOKBACK_HOURS: i64 = 12;
+/// After this long without a look, the watchers may have something to deliver late.
+const OUTAGE_MINUTES: i64 = 1;
+/// How long after an outage to keep looking back to its start for that.
+const CATCH_UP_MINUTES: i64 = 5;
 
 type Period = (DateTime<Utc>, DateTime<Utc>);
 
@@ -21,6 +25,8 @@ struct BreakReminder {
     after: Duration,
     break_length: Duration,
     last_look: Option<DateTime<Utc>>,
+    /// The latest outage: the last look before it and the first one after.
+    outage: Option<Period>,
     /// The latest stretch of use without a break, from its start to the last use seen.
     stretch: Option<Period>,
     /// Last use at the time of the latest reminder.
@@ -33,15 +39,22 @@ impl BreakReminder {
             after: Duration::minutes(after_minutes.into()),
             break_length: Duration::minutes(break_length_minutes.max(1).into()),
             last_look: None,
+            outage: None,
             stretch: None,
             reminded_at: None,
         }
     }
 
     /// Far enough to see a whole stretch, and everything since the last successful look.
+    /// Just after an outage, everything since the last look before it.
     fn lookback(&self, now: DateTime<Utc>) -> Duration {
         let max = Duration::hours(MAX_LOOKBACK_HOURS);
-        let unseen = self.last_look.map_or(max, |look| (now - look).min(max));
+        let catch_up = Duration::minutes(CATCH_UP_MINUTES);
+        let seen_until = match self.outage {
+            Some((before, after)) if now - after < catch_up => Some(before),
+            _ => self.last_look,
+        };
+        let unseen = seen_until.map_or(max, |look| (now - look).min(max));
         unseen.max(self.after + self.break_length)
     }
 
@@ -51,6 +64,11 @@ impl BreakReminder {
     /// Only a gap between two periods is a break. That the last use is long ago proves
     /// nothing: after an outage the watchers deliver what they recorded a little later.
     fn check(&mut self, now: DateTime<Utc>, active: &[Period]) -> Option<Duration> {
+        if let Some(look) = self.last_look {
+            if now - look > Duration::minutes(OUTAGE_MINUTES) {
+                self.outage = Some((look, now));
+            }
+        }
         self.last_look = Some(now);
         // A stretch that ends in the future is from before the clock was set back.
         let mut stretch = self.stretch.filter(|(_, end)| *end <= now);
@@ -137,7 +155,7 @@ pub fn start(hostname: String, after_minutes: u32, length_minutes: u32, shutdown
                         let message =
                             format!("{} at the computer without a break", crate::to_hms(used));
                         if let Err(e) =
-                            crate::notify(AlertType::Threshold, "Time for a break", &message)
+                            crate::notify(AlertType::Break, "Time for a break", &message)
                         {
                             log::error!("Failed to send break reminder: {e}");
                         }
@@ -245,8 +263,8 @@ mod tests {
             "short"
         );
         assert_eq!(
-            reminders((20, 5), &day, (10.0, 90.0), 100.0)[0].0,
-            91,
+            reminders((20, 5), &day, (10.0, 90.0), 100.0),
+            [(91, 91)],
             "long"
         );
     }
@@ -273,6 +291,12 @@ mod tests {
         assert_eq!(reminder.lookback(at(1.0)), Duration::minutes(25));
         assert_eq!(reminder.lookback(at(90.0)), Duration::minutes(90));
         assert_eq!(reminder.lookback(at(9000.0)), Duration::hours(12));
+        // What the watchers deliver late is still seen for a while.
+        reminder.check(at(90.0), &[]);
+        assert_eq!(reminder.lookback(at(91.0)), Duration::minutes(91));
+        reminder.check(at(91.0), &[]);
+        assert_eq!(reminder.lookback(at(94.0)), Duration::minutes(94));
+        assert_eq!(reminder.lookback(at(95.0)), Duration::minutes(25));
     }
 
     /// Older watchers store a period twice, the second time shorter (aw-watcher-afk#61).
