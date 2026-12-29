@@ -196,7 +196,7 @@ class OptInTests(unittest.TestCase):
             with self.subTest(command=command):
                 server = self.server(settings)
                 port = unused_port()
-                if settings is not None:
+                if isinstance(settings, dict):
                     server.settings = {**settings, "http_port": port}
                 observed = []
                 stop = threading.Event()
@@ -250,6 +250,11 @@ class OptInTests(unittest.TestCase):
 
     def test_missing_server_enabled_does_not_inherit_local_true(self):
         self.assert_disabled(QUIET_CONFIG, local_enabled=True)
+
+    def test_malformed_server_setting_does_not_inherit_local_true(self):
+        for settings in (False, True, "off", 1, [], {"enabled": False, "alerts": None}):
+            with self.subTest(settings=settings):
+                self.assert_disabled(settings, local_enabled=True)
 
     def test_enabled_one_shot_commands_deliver(self):
         for command in ("checkin", "checkin-detailed"):

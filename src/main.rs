@@ -290,7 +290,10 @@ fn local_for_malformed(
             enabled: server.get("enabled").and_then(|v| v.as_bool()) == Some(true),
             ..local
         },
-        _ => local,
+        _ => NotificationConfig {
+            enabled: false,
+            ..local
+        },
     }
 }
 
