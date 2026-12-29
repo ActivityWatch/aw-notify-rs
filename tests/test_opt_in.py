@@ -152,7 +152,7 @@ class OptInTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server
 
-    def launch(self, server, command, local_enabled=None, http_port=0):
+    def launch(self, server, command, local_enabled=None, http_port=0, suggest=False):
         lines = [
             "alerts = []",
             "hourly_checkins = false",
@@ -161,6 +161,8 @@ class OptInTests(unittest.TestCase):
             "server_monitoring = false",
             f"http_port = {http_port}",
         ]
+        if suggest:
+            lines.remove("alerts = []")
         if local_enabled is not None:
             lines.append(f"enabled = {str(local_enabled).lower()}")
         self.config.write_text("\n".join(lines) + "\n")
@@ -194,7 +196,7 @@ class OptInTests(unittest.TestCase):
             with self.subTest(command=command):
                 server = self.server(settings)
                 port = unused_port()
-                if settings is not None:
+                if isinstance(settings, dict):
                     server.settings = {**settings, "http_port": port}
                 observed = []
                 stop = threading.Event()
@@ -227,6 +229,16 @@ class OptInTests(unittest.TestCase):
                     f"Disabled {command} performed work: {paths}",
                 )
 
+    def test_tray_only_opt_in_loads_one_suggested_alert(self):
+        server = self.server({"enabled": True})
+        process = self.launch(server, "start", suggest=True)
+        self.assertTrue(server.wait_for_heartbeats(1, timeout=5))
+        time.sleep(0.5)
+        process.send_signal(signal.SIGINT)
+        _, stderr = process.communicate(timeout=5)
+        self.assertEqual(process.returncode, 0, stderr)
+        self.assertIn("Configured 1 alert(s)", stderr)
+
     def test_missing_setting_defaults_off(self):
         self.assert_disabled(None)
 
@@ -238,6 +250,20 @@ class OptInTests(unittest.TestCase):
 
     def test_missing_server_enabled_does_not_inherit_local_true(self):
         self.assert_disabled(QUIET_CONFIG, local_enabled=True)
+
+    def test_malformed_server_setting_does_not_inherit_local_true(self):
+        for settings in (
+            False,
+            True,
+            "off",
+            1,
+            [],
+            [True, [], False, False, False, False, 0],
+            {"enabled": False, "alerts": None},
+        ):
+            for local_enabled in (False, True):
+                with self.subTest(settings=settings, local_enabled=local_enabled):
+                    self.assert_disabled(settings, local_enabled=local_enabled)
 
     def test_enabled_one_shot_commands_deliver(self):
         for command in ("checkin", "checkin-detailed"):

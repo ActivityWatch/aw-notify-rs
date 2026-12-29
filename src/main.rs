@@ -138,6 +138,7 @@ impl Default for AlertConfig {
 #[serde(default)]
 pub struct NotificationConfig {
     pub enabled: bool,
+    // Preserve an explicit empty list rather than restoring the suggestion on reload.
     pub alerts: Vec<AlertConfig>,
     pub hourly_checkins: bool,
     pub new_day_greetings: bool,
@@ -150,33 +151,14 @@ impl Default for NotificationConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            alerts: vec![
-                AlertConfig {
-                    category: "All".to_string(),
-                    label: Some("All".to_string()),
-                    thresholds_minutes: vec![60, 120, 240, 360, 480], // 1h, 2h, 4h, 6h, 8h
-                    positive: false,
-                },
-                AlertConfig {
-                    category: "Media > Social Media".to_string(),
-                    label: Some("🐦 Social Media".to_string()),
-                    thresholds_minutes: vec![15, 30, 60], // 15min, 30min, 1h
-                    positive: false,
-                },
-                AlertConfig {
-                    category: "Media".to_string(),
-                    label: Some("📺 Media".to_string()),
-                    thresholds_minutes: vec![30, 60, 120, 240], // 30min, 1h, 2h, 4h
-                    positive: false,
-                },
-                AlertConfig {
-                    category: "Work".to_string(),
-                    label: Some("💼 Work".to_string()),
-                    thresholds_minutes: vec![15, 30, 60, 120, 240], // 15min, 30min, 1h, 2h, 4h
-                    positive: true,
-                },
-            ],
-            hourly_checkins: true,
+            // One editable suggestion; notifications remain off until opted in.
+            alerts: vec![AlertConfig {
+                category: "Media".to_string(),
+                label: None,
+                thresholds_minutes: vec![45],
+                positive: false,
+            }],
+            hourly_checkins: false,
             new_day_greetings: true,
             server_monitoring: true,
             productivity_score: true,
@@ -275,15 +257,56 @@ fn load_config(custom_path: Option<std::path::PathBuf>) -> Result<NotificationCo
     Ok(config)
 }
 
+/// Parse the server setting, taking the keys it doesn't have from the local config.
+///
+/// The tray toggle of aw-qt and aw-tauri stores only `enabled`. The local file then says
+/// which reminders the user has: files generated before reminders became opt-in list the
+/// earlier defaults, so those users keep them, and edits to the file are respected.
+///
+/// `enabled` itself never comes from the local file once the server has a setting.
+fn with_local_fallback(
+    server: serde_json::Value,
+    local: &NotificationConfig,
+) -> serde_json::Result<NotificationConfig> {
+    let serde_json::Value::Object(server) = server else {
+        return Err(serde::de::Error::custom(
+            "expected an object for the aw-notify setting",
+        ));
+    };
+    let mut merged = serde_json::to_value(local)?;
+    merged["enabled"] = false.into();
+    for (key, value) in server {
+        merged[key] = value;
+    }
+    serde_json::from_value(merged)
+}
+
+/// The local config, for a server setting that can't be read as a whole. Its `enabled`
+/// still counts, so one bad key can't turn notifications on for someone who turned them off.
+fn local_for_malformed(
+    server: &serde_json::Value,
+    local: NotificationConfig,
+) -> NotificationConfig {
+    match server {
+        serde_json::Value::Object(server) => NotificationConfig {
+            enabled: server.get("enabled").and_then(|v| v.as_bool()) == Some(true),
+            ..local
+        },
+        _ => NotificationConfig {
+            enabled: false,
+            ..local
+        },
+    }
+}
+
 /// Try to read `NotificationConfig` from the ActivityWatch settings API (`/api/0/settings/aw-notify`).
 ///
-/// On success, the server config **replaces** the local TOML wholesale (all-or-nothing).
-/// Unset fields fall back to their `Default` values, not to the local TOML. This is
-/// intentional: the server config is the authoritative complete config, not a patch.
+/// On success, every key the server has wins over the local TOML; see [`with_local_fallback`]
+/// for the keys it doesn't have.
 ///
 /// On any failure (key absent / null response, server unreachable after the
-/// startup readiness check, malformed JSON), the local config is returned
-/// unchanged.
+/// startup readiness check, malformed JSON), the local config is used; see
+/// [`local_for_malformed`] for `enabled` in the last case.
 fn try_load_server_config(
     client: &aw_client_rust::blocking::AwClient,
     local: NotificationConfig,
@@ -293,7 +316,7 @@ fn try_load_server_config(
             log::debug!("No aw-notify config on server (using local TOML)");
             local
         }
-        Ok(value) => match serde_json::from_value::<NotificationConfig>(value) {
+        Ok(value) => match with_local_fallback(value.clone(), &local) {
             Ok(server_config) => {
                 log::info!(
                     "Loaded configuration from ActivityWatch settings API (overrides local TOML)"
@@ -305,7 +328,7 @@ fn try_load_server_config(
                     "Server aw-notify config is malformed, falling back to local config: {}",
                     e
                 );
-                local
+                local_for_malformed(&value, local)
             }
         },
         Err(e) => {
@@ -531,6 +554,16 @@ fn start_service(hostname: String, config: NotificationConfig) -> Result<()> {
 }
 
 // CategoryAlert struct (exact copy of Python's CategoryAlert logic)
+/// Limits that earlier versions wrote to config files and settings. Nobody chose them,
+/// so their text must not say "You set".
+const EARLIER_DEFAULT_LIMITS: &[(&str, &[i64])] = &[
+    ("All", &[60, 120, 240, 360, 480]),
+    ("Media > Social Media", &[15, 30, 60]),
+    ("Media", &[30, 60, 120, 240]),
+    ("Twitter", &[15, 30, 60]),
+    ("Youtube", &[15, 30, 60]),
+];
+
 struct CategoryAlert {
     category: String,
     label: String,
@@ -642,6 +675,39 @@ impl CategoryAlert {
         }
     }
 
+    fn is_earlier_default(&self) -> bool {
+        EARLIER_DEFAULT_LIMITS.iter().any(|(category, minutes)| {
+            self.category == *category
+                && self
+                    .thresholds
+                    .iter()
+                    .map(Duration::num_minutes)
+                    .eq(minutes.iter().copied())
+        })
+    }
+
+    fn threshold_message(&self, threshold: Duration) -> String {
+        if !self.positive && !self.is_earlier_default() {
+            return self.limit_message(threshold);
+        }
+        let threshold_str = to_hms(threshold);
+        let spent_str = to_hms(self.time_spent);
+        if threshold_str != spent_str {
+            format!("{}: {}  ({})", self.label, threshold_str, spent_str)
+        } else {
+            format!("{}: {}", self.label, threshold_str)
+        }
+    }
+
+    fn limit_message(&self, threshold: Duration) -> String {
+        format!(
+            "You set a {}-minute limit for {}. You're at {} minutes.",
+            threshold.num_minutes(),
+            self.label,
+            self.time_spent.num_minutes()
+        )
+    }
+
     fn check(&mut self, silent: bool) {
         // Sort thresholds in descending order (like Python)
         let mut untriggered = self.thresholds_untriggered();
@@ -653,19 +719,12 @@ impl CategoryAlert {
                 self.max_triggered = threshold;
 
                 if !silent {
-                    let threshold_str = to_hms(threshold);
-                    let spent_str = to_hms(self.time_spent);
-
                     let title = if self.positive {
                         "Goal reached!"
                     } else {
                         "Time spent"
                     };
-                    let message = if threshold_str != spent_str {
-                        format!("{}: {}  ({})", self.label, threshold_str, spent_str)
-                    } else {
-                        format!("{}: {}", self.label, threshold_str)
-                    };
+                    let message = self.threshold_message(threshold);
 
                     if let Err(e) = notify(AlertType::Threshold, title, &message) {
                         log::error!("Failed to send notification: {}", e);
@@ -684,14 +743,8 @@ impl CategoryAlert {
 fn threshold_alerts(shutdown_rx: Receiver<()>, alert_configs: Vec<AlertConfig>) -> Result<()> {
     log::info!("Starting threshold alerts monitoring...");
 
-    if alert_configs.is_empty() {
-        log::info!("No alerts configured, threshold monitoring disabled");
-        // Still wait for shutdown signal
-        let _ = shutdown_rx.recv();
-        return Ok(());
-    }
-
-    // Create alerts from configuration
+    // Create alerts from configuration. Without any, the loop below still runs: it
+    // refreshes the lease heartbeat.
     let mut alerts: Vec<CategoryAlert> = alert_configs
         .into_iter()
         .map(|config| {
@@ -2225,6 +2278,135 @@ mod tests {
         let defaults = NotificationConfig::default();
         assert_eq!(cfg.hourly_checkins, defaults.hourly_checkins);
         assert_eq!(cfg.http_port, defaults.http_port);
+    }
+
+    #[test]
+    fn defaults_offer_one_daily_media_limit_without_enabling_notifications() {
+        let cfg = NotificationConfig::default();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.alerts.len(), 1);
+        assert_eq!(cfg.alerts[0].category, "Media");
+        assert_eq!(cfg.alerts[0].thresholds_minutes, vec![45]);
+        assert!(!cfg.alerts[0].positive);
+        assert!(!cfg.hourly_checkins);
+        assert!(cfg.new_day_greetings);
+        assert!(cfg.server_monitoring);
+    }
+
+    #[test]
+    fn limit_copy_uses_the_users_label_limit_and_elapsed_minutes() {
+        let mut alert = CategoryAlert::new("Media", vec![Duration::minutes(45)], None, false);
+        alert.time_spent = Duration::minutes(45);
+        assert_eq!(
+            alert.limit_message(Duration::minutes(45)),
+            "You set a 45-minute limit for Media. You're at 45 minutes."
+        );
+        alert.label = "My media".to_string();
+        alert.time_spent = Duration::minutes(73);
+        assert_eq!(
+            alert.limit_message(Duration::minutes(60)),
+            "You set a 60-minute limit for My media. You're at 73 minutes."
+        );
+        alert.check(true);
+        assert!(alert.thresholds_untriggered().is_empty());
+        alert.check(true);
+        assert!(alert.thresholds_untriggered().is_empty());
+    }
+
+    #[test]
+    fn limits_from_earlier_defaults_do_not_claim_the_user_set_them() {
+        let minutes = |list: &[i64]| list.iter().map(|m| Duration::minutes(*m)).collect();
+        for (category, list) in EARLIER_DEFAULT_LIMITS {
+            let mut alert = CategoryAlert::new(category, minutes(list), None, false);
+            alert.time_spent = Duration::minutes(65);
+            let message = alert.threshold_message(Duration::minutes(60));
+            assert_eq!(message, format!("{category}: 1h  (1h 5m)"));
+        }
+        // The suggestion, or a list the user changed, is their own limit.
+        for list in [&[45][..], &[30, 60][..]] {
+            let mut alert = CategoryAlert::new("Media", minutes(list), None, false);
+            alert.time_spent = Duration::minutes(65);
+            let message = alert.threshold_message(Duration::minutes(list[0]));
+            assert!(message.starts_with("You set a "), "{message}");
+        }
+    }
+
+    #[test]
+    fn saved_empty_local_list_stays_empty_through_tray_toggle() {
+        let local: NotificationConfig = toml::from_str("enabled = false\nalerts = []\n").unwrap();
+        let saved = toml::to_string_pretty(&local).unwrap();
+        let reloaded: NotificationConfig = toml::from_str(&saved).unwrap();
+        let cfg = with_local_fallback(serde_json::json!({"enabled": true}), &reloaded).unwrap();
+        assert!(cfg.enabled);
+        assert!(cfg.alerts.is_empty());
+    }
+
+    #[test]
+    fn generated_config_accepts_an_added_alert() {
+        let generated = toml::to_string_pretty(&NotificationConfig::default()).unwrap();
+        let edited = format!(
+            "{generated}\n[[alerts]]\ncategory = \"Work\"\nthresholds_minutes = [90]\npositive = false\n"
+        );
+        let cfg: NotificationConfig = toml::from_str(&edited).unwrap();
+        assert_eq!(cfg.alerts.len(), 2);
+        assert_eq!(cfg.alerts[1].category, "Work");
+        assert_eq!(cfg.alerts[1].thresholds_minutes, vec![90]);
+    }
+
+    /// What the tray toggle stores must not drop the reminders of the local file.
+    #[test]
+    fn enabled_only_server_setting_keeps_local_reminders() {
+        let local = NotificationConfig {
+            alerts: vec![make_alert("Work", vec![30, 60])],
+            hourly_checkins: true,
+            server_monitoring: false,
+            ..Default::default()
+        };
+        let cfg = with_local_fallback(serde_json::json!({ "enabled": true }), &local).unwrap();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.alerts[0].thresholds_minutes, vec![30, 60]);
+        assert!(cfg.hourly_checkins);
+        assert!(!cfg.server_monitoring);
+    }
+
+    #[test]
+    fn server_keys_win_over_local_ones() {
+        let local = NotificationConfig {
+            enabled: true,
+            alerts: vec![make_alert("Work", vec![30, 60])],
+            hourly_checkins: true,
+            ..Default::default()
+        };
+        // An empty list is a choice, not a missing key.
+        let server = serde_json::json!({ "alerts": [], "hourly_checkins": false });
+        let cfg = with_local_fallback(server, &local).unwrap();
+        assert!(cfg.alerts.is_empty());
+        assert!(!cfg.hourly_checkins);
+        // Opting in locally does not count once the server has a setting.
+        assert!(!cfg.enabled);
+        assert!(with_local_fallback(serde_json::json!({ "alerts": "bad" }), &local).is_err());
+    }
+
+    #[test]
+    fn malformed_server_setting_cannot_turn_notifications_on() {
+        let local = || NotificationConfig {
+            enabled: true,
+            alerts: vec![make_alert("Work", vec![30])],
+            ..Default::default()
+        };
+        for (server, enabled) in [
+            (
+                serde_json::json!({ "enabled": false, "alerts": null }),
+                false,
+            ),
+            (serde_json::json!({ "alerts": null }), false),
+            (serde_json::json!({ "enabled": true, "alerts": null }), true),
+        ] {
+            assert!(with_local_fallback(server.clone(), &local()).is_err());
+            let cfg = local_for_malformed(&server, local());
+            assert_eq!(cfg.enabled, enabled, "{server}");
+            assert_eq!(cfg.alerts.len(), 1);
+        }
     }
 
     #[test]
