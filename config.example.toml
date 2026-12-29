@@ -32,14 +32,13 @@ productivity_score = true
 http_port = 0
 
 # Category alerts configuration
-# There are no alerts by default: add one for each reminder you want.
-# Each alert monitors a specific category and sends notifications when thresholds are reached.
-# Start with one category and one daily limit:
-# [[alerts]]
-# category = "Media"          # Category to monitor (must match ActivityWatch categories, "All" = total time)
-# label = "📺 Media"          # Display name in notifications
-# thresholds_minutes = [45]   # Notify once, after 45 minutes in a day
-# positive = false            # false = "Time spent", true = "Goal reached!"
+# Suggested: one limit for one category. Change it to what suits you.
+# The category must exist in your own ActivityWatch categories.
+# To remove all alerts, remove this block and set alerts = [] ABOVE any [[alerts]].
+[[alerts]]
+category = "Media"
+thresholds_minutes = [45]     # Notify once, at 45 minutes in a day
+positive = false             # Names your own limit without blame
 
 # Example: Social Media Alert
 # [[alerts]]

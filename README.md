@@ -297,7 +297,7 @@ The default configuration file location varies by operating system:
 
 ### Automatic Configuration Generation
 
-When you first run aw-notify-rs, it will automatically create a default configuration file if one doesn't exist. It has no category alerts and no hourly check-ins; add the reminders you want.
+When you first run aw-notify-rs, it will automatically create a default configuration file if one doesn't exist. Notifications stay off until you enable them. The file suggests one daily Media limit at 45 minutes, shown once at that limit, and no hourly check-ins. Edit or remove this suggestion to suit you; 45 minutes is a starting anchor, not a measured personal recommendation. An explicitly saved empty `alerts = []` stays empty. Existing files keep their reminders. The category name must match your own categories.
 
 ```bash
 # First run will create the default config automatically

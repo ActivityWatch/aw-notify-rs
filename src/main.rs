@@ -138,9 +138,7 @@ impl Default for AlertConfig {
 #[serde(default)]
 pub struct NotificationConfig {
     pub enabled: bool,
-    // Left out when empty: `alerts = []` in the generated config file would make
-    // adding an `[[alerts]]` section below it a TOML error.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    // Preserve an explicit empty list rather than restoring the suggestion on reload.
     pub alerts: Vec<AlertConfig>,
     pub hourly_checkins: bool,
     pub new_day_greetings: bool,
@@ -153,8 +151,13 @@ impl Default for NotificationConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            // No reminders until the user picks them (ActivityWatch/activitywatch#1435).
-            alerts: Vec::new(),
+            // One editable suggestion; notifications remain off until opted in.
+            alerts: vec![AlertConfig {
+                category: "Media".to_string(),
+                label: None,
+                thresholds_minutes: vec![45],
+                positive: false,
+            }],
             hourly_checkins: false,
             new_day_greetings: true,
             server_monitoring: true,
@@ -657,6 +660,15 @@ impl CategoryAlert {
         }
     }
 
+    fn limit_message(&self, threshold: Duration) -> String {
+        format!(
+            "You set a {}-minute limit for {}. You're at {} minutes.",
+            threshold.num_minutes(),
+            self.label,
+            self.time_spent.num_minutes()
+        )
+    }
+
     fn check(&mut self, silent: bool) {
         // Sort thresholds in descending order (like Python)
         let mut untriggered = self.thresholds_untriggered();
@@ -676,7 +688,9 @@ impl CategoryAlert {
                     } else {
                         "Time spent"
                     };
-                    let message = if threshold_str != spent_str {
+                    let message = if !self.positive {
+                        self.limit_message(threshold)
+                    } else if threshold_str != spent_str {
                         format!("{}: {}  ({})", self.label, threshold_str, spent_str)
                     } else {
                         format!("{}: {}", self.label, threshold_str)
@@ -2237,12 +2251,46 @@ mod tests {
     }
 
     #[test]
-    fn defaults_have_no_reminders_the_user_did_not_choose() {
+    fn defaults_offer_one_daily_media_limit_without_enabling_notifications() {
         let cfg = NotificationConfig::default();
-        assert!(cfg.alerts.is_empty());
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.alerts.len(), 1);
+        assert_eq!(cfg.alerts[0].category, "Media");
+        assert_eq!(cfg.alerts[0].thresholds_minutes, vec![45]);
+        assert!(!cfg.alerts[0].positive);
         assert!(!cfg.hourly_checkins);
         assert!(cfg.new_day_greetings);
         assert!(cfg.server_monitoring);
+    }
+
+    #[test]
+    fn limit_copy_uses_the_users_label_limit_and_elapsed_minutes() {
+        let mut alert = CategoryAlert::new("Media", vec![Duration::minutes(45)], None, false);
+        alert.time_spent = Duration::minutes(45);
+        assert_eq!(
+            alert.limit_message(Duration::minutes(45)),
+            "You set a 45-minute limit for Media. You're at 45 minutes."
+        );
+        alert.label = "My media".to_string();
+        alert.time_spent = Duration::minutes(73);
+        assert_eq!(
+            alert.limit_message(Duration::minutes(60)),
+            "You set a 60-minute limit for My media. You're at 73 minutes."
+        );
+        alert.check(true);
+        assert!(alert.thresholds_untriggered().is_empty());
+        alert.check(true);
+        assert!(alert.thresholds_untriggered().is_empty());
+    }
+
+    #[test]
+    fn saved_empty_local_list_stays_empty_through_tray_toggle() {
+        let local: NotificationConfig = toml::from_str("enabled = false\nalerts = []\n").unwrap();
+        let saved = toml::to_string_pretty(&local).unwrap();
+        let reloaded: NotificationConfig = toml::from_str(&saved).unwrap();
+        let cfg = with_local_fallback(serde_json::json!({"enabled": true}), &reloaded).unwrap();
+        assert!(cfg.enabled);
+        assert!(cfg.alerts.is_empty());
     }
 
     #[test]
