@@ -104,9 +104,12 @@ fn active_periods(hostname: &str, start: DateTime<Utc>, end: DateTime<Utc>) -> R
     let client = crate::AW_CLIENT
         .get()
         .ok_or_else(|| anyhow!("Client not initialized"))?;
+    // Asked every few seconds, so nothing here logs a failure itself: the caller does, once.
+    let bid_browsers = crate::fetch_browser_buckets(client, hostname)?;
+    let pattern = client.get_setting("always_active_pattern").ok();
     let params = QueryParams::Desktop(DesktopQueryParams {
         base: QueryParamsBase {
-            bid_browsers: crate::get_browser_buckets(client, hostname),
+            bid_browsers,
             classes: vec![],
             filter_classes: vec![],
             filter_afk: true,
@@ -114,7 +117,9 @@ fn active_periods(hostname: &str, start: DateTime<Utc>, end: DateTime<Utc>) -> R
         },
         bid_window: format!("aw-watcher-window_{hostname}"),
         bid_afk: format!("aw-watcher-afk_{hostname}"),
-        always_active_pattern: crate::get_always_active_pattern(client),
+        always_active_pattern: crate::normalize_always_active_pattern(
+            pattern.as_ref().and_then(|v| v.as_str()),
+        ),
     });
     let query = format!(
         "{};\nRETURN = sort_by_timestamp(not_afk);",

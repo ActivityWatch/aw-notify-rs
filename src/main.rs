@@ -1843,18 +1843,23 @@ fn normalize_always_active_pattern(pattern: Option<&str>) -> Option<String> {
 /// The host's browser buckets, so audible tabs count as active time like in aw-webui.
 /// Without them the query's `include_audible` has no events to look at.
 fn get_browser_buckets(client: &aw_client_rust::blocking::AwClient, hostname: &str) -> Vec<String> {
-    match client.get_buckets() {
-        Ok(buckets) => select_browser_buckets(
-            buckets
-                .iter()
-                .map(|(id, b)| (id.as_str(), b._type.as_str(), b.hostname.as_str())),
-            hostname,
-        ),
-        Err(e) => {
-            log::warn!("Failed to fetch buckets, audible tabs won't count: {}", e);
-            vec![]
-        }
-    }
+    fetch_browser_buckets(client, hostname).unwrap_or_else(|e| {
+        log::warn!("Failed to fetch buckets, audible tabs won't count: {}", e);
+        vec![]
+    })
+}
+
+fn fetch_browser_buckets(
+    client: &aw_client_rust::blocking::AwClient,
+    hostname: &str,
+) -> Result<Vec<String>> {
+    let buckets = client.get_buckets()?;
+    Ok(select_browser_buckets(
+        buckets
+            .iter()
+            .map(|(id, b)| (id.as_str(), b._type.as_str(), b.hostname.as_str())),
+        hostname,
+    ))
 }
 
 /// Pick the browser buckets of `hostname` from `(id, type, hostname)` rows, falling back to
