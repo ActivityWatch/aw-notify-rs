@@ -6,9 +6,9 @@ enabled = false
 #
 # This is an example configuration file for aw-notify-rs.
 # A default configuration file like this is automatically created at:
-# - Linux: ~/.config/aw-notify/config.toml
-# - macOS: ~/Library/Application Support/aw-notify/config.toml
-# - Windows: %APPDATA%\aw-notify\config.toml
+# - Linux: ~/.config/activitywatch/aw-notify/config.toml
+# - macOS: ~/Library/Application Support/activitywatch/aw-notify/config.toml
+# - Windows: %APPDATA%\activitywatch\aw-notify\config.toml
 #
 # The configuration file is created automatically on first run.
 
@@ -23,6 +23,14 @@ server_monitoring = true
 
 # Enable or disable productivity score notification on new day
 productivity_score = true
+
+# Remind you to take a break after this many minutes at the computer without one,
+# and again after as many more. 0 = off
+break_after_minutes = 0
+
+# How many minutes away from the computer count as a break. ActivityWatch notices
+# nothing shorter than the `timeout` in aw-watcher-afk.toml (3 minutes by default)
+break_length_minutes = 5
 
 # Port for the local HTTP API that other modules use to send notifications
 # (POST http://127.0.0.1:<http_port>/notify). See the README section

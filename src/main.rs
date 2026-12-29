@@ -25,6 +25,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time;
 
+mod breaks;
 mod dirs;
 mod lease;
 mod logging;
@@ -143,6 +144,10 @@ pub struct NotificationConfig {
     pub new_day_greetings: bool,
     pub server_monitoring: bool,
     pub productivity_score: bool,
+    /// Remind of a break after this many minutes of use without one. 0 = off.
+    pub break_after_minutes: u32,
+    /// How long away from the computer counts as a break.
+    pub break_length_minutes: u32,
     pub http_port: u16,
 }
 
@@ -180,6 +185,8 @@ impl Default for NotificationConfig {
             new_day_greetings: true,
             server_monitoring: true,
             productivity_score: true,
+            break_after_minutes: 0,
+            break_length_minutes: 5,
             http_port: 0,
         }
     }
@@ -436,6 +443,7 @@ fn start_service(hostname: String, config: NotificationConfig) -> Result<()> {
     let (shutdown_tx_monitor, shutdown_rx_monitor) = bounded::<()>(1);
     let (shutdown_tx_http, shutdown_rx_http) = bounded::<()>(1);
     let (shutdown_tx_heartbeat, shutdown_rx_heartbeat) = bounded::<()>(1);
+    let (shutdown_tx_breaks, shutdown_rx_breaks) = bounded::<()>(1);
     telemetry::start(
         AW_CLIENT.get().expect("AW_CLIENT not initialized"),
         &hostname,
@@ -454,6 +462,7 @@ fn start_service(hostname: String, config: NotificationConfig) -> Result<()> {
         shutdown_tx_http.clone(),
         shutdown_tx_worker.clone(),
         shutdown_tx_heartbeat.clone(),
+        shutdown_tx_breaks.clone(),
     ];
 
     if let Err(e) = ctrlc::set_handler(move || {
@@ -501,6 +510,15 @@ fn start_service(hostname: String, config: NotificationConfig) -> Result<()> {
         start_server_monitor(shutdown_rx_monitor);
     } else {
         log::info!("Server monitoring disabled in configuration");
+    }
+
+    if config.break_after_minutes != 0 {
+        breaks::start(
+            hostname.clone(),
+            config.break_after_minutes,
+            config.break_length_minutes,
+            shutdown_rx_breaks,
+        );
     }
 
     if config.http_port != 0 {
@@ -2248,6 +2266,8 @@ mod tests {
             new_day_greetings: false,
             server_monitoring: false,
             productivity_score: false,
+            break_after_minutes: 0,
+            break_length_minutes: 5,
             http_port: 9999,
         };
         // Simulate the happy path of try_load_server_config.

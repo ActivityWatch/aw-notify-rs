@@ -15,6 +15,7 @@ This is a Rust rewrite of the Python version, organized across multiple modules,
 
 - **Time Summaries**: Get daily and hourly summaries of your most-used categories
 - **Threshold Alerts**: Receive notifications when you reach specific time thresholds
+- **Break Reminders**: Be told after an hour (or any time you choose) without a break
 - **Server Monitoring**: Get notified if the ActivityWatch server goes down
 - **New Day Greetings**: Start your day with a greeting showing the current date
 - **Cross-platform**: Native desktop notifications on macOS, Linux, and Windows
@@ -278,15 +279,15 @@ This implementation uses a simplified architecture that mirrors the Python versi
 
 ## Configuration
 
-aw-notify-rs supports flexible configuration through a TOML configuration file. By default, it looks for a configuration file at `~/.config/aw-notify/config.toml`.
+aw-notify-rs supports flexible configuration through a TOML configuration file. By default, it looks for a configuration file at `~/.config/activitywatch/aw-notify/config.toml`.
 
 ### Configuration File Location
 
 The default configuration file location varies by operating system:
 
-- **Linux**: `~/.config/aw-notify/config.toml`
-- **macOS**: `~/Library/Application Support/aw-notify/config.toml`
-- **Windows**: `%APPDATA%\aw-notify\config.toml`
+- **Linux**: `~/.config/activitywatch/aw-notify/config.toml`
+- **macOS**: `~/Library/Application Support/activitywatch/aw-notify/config.toml`
+- **Windows**: `%APPDATA%\activitywatch\aw-notify\config.toml`
 
 ### Automatic Configuration Generation
 
@@ -306,6 +307,21 @@ The configuration file supports the following options:
 - `new_day_greetings`: Enable/disable new day greeting notifications (default: true)
 - `server_monitoring`: Enable/disable ActivityWatch server monitoring alerts (default: true)
 - `http_port`: Port for the local HTTP API that other modules use to send notifications (default: 5667). See [Sending notifications from other modules](#sending-notifications-from-other-modules).
+
+#### Break Reminders
+- `break_after_minutes`: Remind you after this many minutes at the computer without a break, and again after as many more (default: 0, off)
+- `break_length_minutes`: How many minutes away count as a break (default: 5, at least 1)
+
+```toml
+# Rest your eyes: every 20 minutes, unless you were away for 3
+break_after_minutes = 20
+break_length_minutes = 3
+```
+
+Time at the computer is what the Activity page counts as active, so a call in an
+always-active app or a video with sound in the browser is not a break. Neither is a
+pause shorter than `timeout` in `aw-watcher-afk.toml` (180 seconds by default): to
+make a one-minute break count, set that to 60 as well.
 
 #### Category Alerts
 Configure custom category alerts using the `[[alerts]]` sections:
