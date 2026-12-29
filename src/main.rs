@@ -269,7 +269,9 @@ fn with_local_fallback(
     local: &NotificationConfig,
 ) -> serde_json::Result<NotificationConfig> {
     let serde_json::Value::Object(server) = server else {
-        return serde_json::from_value(server);
+        return Err(serde::de::Error::custom(
+            "expected an object for the aw-notify setting",
+        ));
     };
     let mut merged = serde_json::to_value(local)?;
     merged["enabled"] = false.into();
@@ -2300,10 +2302,12 @@ mod tests {
     fn generated_config_accepts_an_added_alert() {
         let generated = toml::to_string_pretty(&NotificationConfig::default()).unwrap();
         let edited = format!(
-            "{generated}\n[[alerts]]\ncategory = \"Media\"\nthresholds_minutes = [45]\npositive = false\n"
+            "{generated}\n[[alerts]]\ncategory = \"Work\"\nthresholds_minutes = [90]\npositive = false\n"
         );
         let cfg: NotificationConfig = toml::from_str(&edited).unwrap();
-        assert_eq!(cfg.alerts[0].thresholds_minutes, vec![45]);
+        assert_eq!(cfg.alerts.len(), 2);
+        assert_eq!(cfg.alerts[1].category, "Work");
+        assert_eq!(cfg.alerts[1].thresholds_minutes, vec![90]);
     }
 
     /// What the tray toggle stores must not drop the reminders of the local file.

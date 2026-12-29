@@ -252,9 +252,18 @@ class OptInTests(unittest.TestCase):
         self.assert_disabled(QUIET_CONFIG, local_enabled=True)
 
     def test_malformed_server_setting_does_not_inherit_local_true(self):
-        for settings in (False, True, "off", 1, [], {"enabled": False, "alerts": None}):
-            with self.subTest(settings=settings):
-                self.assert_disabled(settings, local_enabled=True)
+        for settings in (
+            False,
+            True,
+            "off",
+            1,
+            [],
+            [True, [], False, False, False, False, 0],
+            {"enabled": False, "alerts": None},
+        ):
+            for local_enabled in (False, True):
+                with self.subTest(settings=settings, local_enabled=local_enabled):
+                    self.assert_disabled(settings, local_enabled=local_enabled)
 
     def test_enabled_one_shot_commands_deliver(self):
         for command in ("checkin", "checkin-detailed"):
