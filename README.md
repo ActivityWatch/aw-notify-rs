@@ -540,7 +540,8 @@ allows a missed pulse. Freshness reports process liveness, not successful querie
 or proof that a human saw a notification.
 
 Each event starts with zero duration and has this data shape (all seven alert types
-are always present):
+are always present; a later version may add types under the same `schema_version`,
+so ignore the ones you don't know):
 
 ```json
 {
