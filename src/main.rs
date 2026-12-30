@@ -2134,6 +2134,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn example_config_matches_the_defaults() {
+        let example: NotificationConfig =
+            toml::from_str(include_str!("../config.example.toml")).unwrap();
+        assert_eq!(
+            toml::to_string(&example).unwrap(),
+            toml::to_string(&NotificationConfig::default()).unwrap()
+        );
+    }
+
+    #[test]
     fn notifications_require_explicit_opt_in() {
         for json in ["{}", r#"{"enabled":false}"#] {
             let config: NotificationConfig = serde_json::from_str(json).unwrap();
