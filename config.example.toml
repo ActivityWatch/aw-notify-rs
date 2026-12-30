@@ -42,15 +42,15 @@ positive = false             # Names your own limit without blame
 
 # Example: Social Media Alert
 # [[alerts]]
-# category = "Social Media"
+# category = "Media > Social Media"
 # label = "📱 Social Media"
 # thresholds_minutes = [30, 60, 120]
 # positive = false
 
-# Example: Programming Alert (positive reinforcement)
+# Example: Work Alert (positive reinforcement)
 # [[alerts]]
-# category = "Programming"
-# label = "💻 Programming"
+# category = "Work"
+# label = "💼 Work"
 # thresholds_minutes = [30, 60, 120, 180, 240]
 # positive = true
 
@@ -76,15 +76,16 @@ positive = false             # Names your own limit without blame
 # thresholds_minutes = [30, 60, 120]
 # positive = false
 
-# Example: Custom category with emoji
+# Example: Label with emoji
 # [[alerts]]
-# category = "Gaming"
+# category = "Media > Games"
 # label = "🎮 Gaming"
 # thresholds_minutes = [60, 120, 180]
 # positive = false
 
 # Notes:
-# - Categories must match exactly what ActivityWatch reports
+# - Categories must match exactly what ActivityWatch reports, with all levels: "Social Media" alone never
+#   fires, "Media > Social Media" does. Your categories are listed in the web UI under Settings
 # - Nested categories are fully supported using " > " separator (e.g., "Work > Programming > Rust")
 # - You can set alerts for both top-level categories (e.g., "Work") and nested categories (e.g., "Work > Programming")
 # - Threshold alerts use the full category hierarchy, so nested categories will be matched exactly

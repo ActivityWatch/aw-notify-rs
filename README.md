@@ -315,14 +315,14 @@ The configuration file supports the following options:
 - `hourly_checkins`: Enable/disable hourly activity summaries (default: false)
 - `new_day_greetings`: Enable/disable new day greeting notifications (default: true)
 - `server_monitoring`: Enable/disable ActivityWatch server monitoring alerts (default: true)
-- `http_port`: Port for the local HTTP API that other modules use to send notifications (default: 5667). See [Sending notifications from other modules](#sending-notifications-from-other-modules).
+- `http_port`: Port for the local HTTP API that other modules use to send notifications (default: 0, which is off). See [Sending notifications from other modules](#sending-notifications-from-other-modules).
 
 #### Category Alerts
 Configure custom category alerts using the `[[alerts]]` sections:
 
 ```toml
 [[alerts]]
-category = "Programming"           # Category name (must match ActivityWatch)
+category = "Work > Programming"    # Category name with all its levels (must match ActivityWatch)
 label = "💻 Programming"          # Display label with optional emoji
 thresholds_minutes = [30, 60, 120, 180, 240]  # Alert thresholds in minutes
 positive = true                    # true = "Goal reached!", false = "Time spent" warning
@@ -367,14 +367,14 @@ positive = false
 
 # Limit distractions
 [[alerts]]
-category = "Social Media"
+category = "Media > Social Media"
 label = "📱 Social Media"
 thresholds_minutes = [15, 30]    # Early warnings for social media
 positive = false
 
 [[alerts]]
-category = "YouTube"
-label = "📺 YouTube"
+category = "Media > Video"
+label = "📺 Video"
 thresholds_minutes = [20, 45]    # Limit video consumption
 positive = false
 ```
@@ -388,21 +388,15 @@ new_day_greetings = true
 server_monitoring = true
 
 [[alerts]]
-category = "Programming"
-label = "💻 Programming"
+category = "Work"
+label = "💼 Work"
 thresholds_minutes = [30, 60, 120, 180, 240]
-positive = true                  # Celebrate coding achievements
+positive = true                  # Celebrate time spent working
 
 [[alerts]]
-category = "Social Media"
-label = "📱 Social Media"
-thresholds_minutes = [15, 30]    # Early warnings for social media
-positive = false
-
-[[alerts]]
-category = "YouTube"
-label = "📺 YouTube"
-thresholds_minutes = [20, 45]    # Limit video consumption
+category = "Media"
+label = "📺 Media"
+thresholds_minutes = [20, 45]    # Early warnings for videos, games and social media
 positive = false
 ```
 
