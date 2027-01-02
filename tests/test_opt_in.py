@@ -62,6 +62,7 @@ class MockActivityWatch(ThreadingHTTPServer):
         self.requests = []
         self.changed = threading.Condition()
         self.release_heartbeat = None
+        self.release_setting = None
         self.info_failures = 0
         super().__init__(("127.0.0.1", port), MockHandler)
 
@@ -108,6 +109,8 @@ class MockHandler(BaseHTTPRequestHandler):
             }
         elif path == "/api/0/settings/aw-notify":
             response = self.server.settings
+            if self.server.release_setting is not None:
+                self.server.release_setting.wait(timeout=10)
         elif path == "/api/0/query":
             response = [
                 {
@@ -238,6 +241,70 @@ class OptInTests(unittest.TestCase):
         _, stderr = process.communicate(timeout=5)
         self.assertEqual(process.returncode, 0, stderr)
         self.assertIn("Configured 1 alert(s)", stderr)
+
+    def test_alert_saved_while_running_applies_without_restart(self):
+        server = self.server({"enabled": True, **QUIET_CONFIG})
+        process = self.launch(server, "start")
+        self.assertTrue(server.wait_for_heartbeats(1, timeout=5))
+        time.sleep(1)  # the summaries at startup ask for today's time, too
+        queries = len(server.matching("/query"))
+        # The mock reports an hour of Work: 30 minutes are already passed, 8 hours are not.
+        alert = {"category": "Work", "positive": True}
+        server.settings = {
+            **server.settings,
+            "alerts": [
+                {**alert, "thresholds_minutes": [30]},
+                {**alert, "thresholds_minutes": [480]},
+            ],
+        }
+        with server.changed:
+            self.assertTrue(
+                server.changed.wait_for(
+                    lambda: len(server.matching("/query")) > queries, timeout=15
+                ),
+                "The new alerts never asked for today's time",
+            )
+        time.sleep(0.5)
+        process.send_signal(signal.SIGINT)
+        stdout, stderr = process.communicate(timeout=5)
+        self.assertIn("now 2 alert(s)", stderr)
+        self.assertNotIn("Goal reached!", stdout, "Passed before it was set: not news")
+
+    def test_malformed_setting_keeps_local_alerts_while_running(self):
+        alert = {"category": "Work", "thresholds_minutes": [480], "positive": True}
+        server = self.server({"enabled": True, "http_port": "x", "alerts": [alert] * 2})
+        process = self.launch(server, "start", suggest=True)
+        with server.changed:
+            # Once at the start, then twice by the watcher for saved alerts.
+            self.assertTrue(
+                server.changed.wait_for(
+                    lambda: len(server.matching("/settings/aw-notify")) >= 3, timeout=20
+                ),
+                "The setting was not read again",
+            )
+        time.sleep(0.5)
+        process.send_signal(signal.SIGINT)
+        _, stderr = process.communicate(timeout=5)
+        self.assertIn("Configured 1 alert(s)", stderr)
+        self.assertNotIn("Alerts changed", stderr)
+
+    def test_sigint_does_not_wait_for_stalled_setting(self):
+        server = self.server({"enabled": True, **QUIET_CONFIG})
+        process = self.launch(server, "start")
+        self.assertTrue(server.wait_for_heartbeats(1, timeout=5))
+        server.release_setting = threading.Event()
+        self.addCleanup(server.release_setting.set)
+        reads = len(server.matching("/settings/aw-notify"))
+        with server.changed:
+            self.assertTrue(
+                server.changed.wait_for(
+                    lambda: len(server.matching("/settings/aw-notify")) > reads, 15
+                )
+            )
+        time.sleep(0.5)
+        process.send_signal(signal.SIGINT)
+        process.communicate(timeout=3)
+        self.assertEqual(process.returncode, 0)
 
     def test_missing_setting_defaults_off(self):
         self.assert_disabled(None)

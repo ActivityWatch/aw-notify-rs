@@ -67,7 +67,8 @@ this flag. The server must be reachable to read the authoritative opt-in setting
 failures remain errors. Once settings are loaded, a disabled launch exits
 successfully before querying activity,
 starting the HTTP listener, creating a bucket, or sending notifications.
-Configuration is read at launch; restart the process after changing settings.
+Alerts saved in the server setting apply within seconds. Everything else is read at
+launch; restart the process after changing it, or after editing the local file.
 Managers and their tray toggles are configured separately.
 
 ### Starting the notification service
