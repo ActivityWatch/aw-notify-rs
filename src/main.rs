@@ -20,7 +20,7 @@ use std::cmp::Ordering as cmpOrdering;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time;
@@ -60,11 +60,16 @@ pub struct QueuedNotification {
     pub sender: Option<String>,
 }
 
-type CacheValue = (DateTime<Utc>, HashMap<String, f64>);
+/// When it was read, under which `SETTINGS_VERSION`, and the seconds per category.
+type CacheValue = (DateTime<Utc>, u64, HashMap<String, f64>);
 static TIME_CACHE: Lazy<DashMap<String, CacheValue>> = Lazy::new(DashMap::new);
 
 type ClassesCacheValue = (DateTime<Utc>, Vec<ClassSetting>);
 static CLASSES_CACHE: Lazy<DashMap<String, ClassesCacheValue>> = Lazy::new(DashMap::new);
+
+/// Goes up when the categories or alerts change. Times read before no longer count, and
+/// neither do those that another thread is still reading at that moment.
+static SETTINGS_VERSION: AtomicU64 = AtomicU64::new(0);
 
 // Constants (matching Python exactly)
 /// Start of the logical day in minutes after midnight, from the server's
@@ -312,12 +317,13 @@ fn watch_settings() -> Receiver<Saved> {
                     let _ = tx.send(Saved::Alerts(alerts));
                 }
             }
-            if let Ok(classes) = client.get_setting("classes") {
-                // The first reading is what the alerts start with.
-                if last_classes.as_ref().is_some_and(|last| *last != classes) {
+            if let Ok(classes) = client.get_setting("classes").map(Some) {
+                // The first reading counts as a change, too: the alerts may have started with
+                // older categories, or with none if the server didn't answer.
+                if last_classes != classes {
                     let _ = tx.send(Saved::Categories);
+                    last_classes = classes;
                 }
-                last_classes = Some(classes);
             }
             thread::sleep(time::Duration::from_secs(10));
         }
@@ -910,7 +916,7 @@ fn threshold_alerts(shutdown_rx: Receiver<()>, mut configs: Vec<AlertConfig>) ->
                     if saved != configs {
                         // An alert is often saved right after its category.
                         CLASSES_CACHE.clear();
-                        TIME_CACHE.clear();
+                        SETTINGS_VERSION.fetch_add(1, Ordering::SeqCst);
                         apply_alerts(&mut alerts, &saved);
                         log::info!("Alerts changed, now {} alert(s)", alerts.len());
                         configs = saved;
@@ -920,9 +926,9 @@ fn threshold_alerts(shutdown_rx: Receiver<()>, mut configs: Vec<AlertConfig>) ->
                     // The edit can move hours into a category at once, so no alert can rely
                     // on its last reading.
                     CLASSES_CACHE.clear();
-                    TIME_CACHE.clear();
+                    SETTINGS_VERSION.fetch_add(1, Ordering::SeqCst);
                     alerts.iter_mut().for_each(CategoryAlert::read_again);
-                    log::info!("Categories changed, reading today's time again");
+                    log::info!("New categories, reading today's time again");
                 }
                 Err(_) => {
                     // The watcher ended. Its closed channel would be ready at once, every time.
@@ -948,31 +954,29 @@ fn time_cache_key(date: Option<DateTime<Utc>>, now: &Zoned) -> Result<String> {
 }
 
 // Cache implementation (matching Python's @cache_ttl decorator)
+fn cached_time(
+    key: &str,
+    read: impl FnOnce() -> Result<HashMap<String, f64>>,
+) -> Result<HashMap<String, f64>> {
+    let version = SETTINGS_VERSION.load(Ordering::SeqCst);
+    if let Some(entry) = TIME_CACHE.get(key) {
+        let (read_at, read_version, times) = entry.value();
+        if *read_version == version && (Utc::now() - *read_at).num_seconds() < CACHE_TTL_SECONDS {
+            return Ok(times.clone());
+        }
+    }
+    let times = read()?;
+    TIME_CACHE.insert(key.to_string(), (Utc::now(), version, times.clone()));
+    Ok(times)
+}
+
 fn get_time(
     date: Option<DateTime<Utc>>,
     aggregation_mode: CategoryAggregation,
 ) -> Result<HashMap<String, f64>> {
     let cache_key = time_cache_key(date, &Zoned::now())?;
 
-    let raw_data = {
-        let mut hit = None;
-        if let Some(entry) = TIME_CACHE.get(&cache_key) {
-            let (cached_time, cached_data) = entry.value();
-            if (Local::now().with_timezone(&Utc) - *cached_time).num_seconds() < CACHE_TTL_SECONDS {
-                hit = Some(cached_data.clone());
-            }
-        }
-        hit
-    };
-
-    let result = match raw_data {
-        Some(data) => data,
-        None => {
-            let res = query_activitywatch(date)?;
-            TIME_CACHE.insert(cache_key, (Local::now().with_timezone(&Utc), res.clone()));
-            res
-        }
-    };
+    let result = cached_time(&cache_key, || query_activitywatch(date))?;
 
     // Apply aggregation based on the mode
     match aggregation_mode {
@@ -2779,6 +2783,22 @@ mod tests {
         alert.record(now, wait, Ok(HashMap::new()));
         assert_eq!(alert.time_spent, Duration::zero());
         assert_eq!(alert.max_triggered, Duration::hours(2));
+    }
+
+    #[test]
+    fn a_time_that_was_being_read_during_an_edit_is_not_kept() {
+        let read = |hours: f64, edit: bool| {
+            let times = cached_time("test: read during an edit", || {
+                if edit {
+                    SETTINGS_VERSION.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(HashMap::from([("Work".to_string(), hours)]))
+            });
+            times.unwrap()["Work"]
+        };
+        assert_eq!(read(1.0, true), 1.0);
+        assert_eq!(read(2.0, false), 2.0, "counted by the old rules");
+        assert_eq!(read(3.0, false), 2.0, "the cache is not used");
     }
 
     #[test]

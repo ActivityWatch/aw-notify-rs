@@ -65,6 +65,7 @@ class MockActivityWatch(ThreadingHTTPServer):
         self.release_setting = None
         self.info_failures = 0
         self.classes = None
+        self.classes_failures = 0
         self.work_seconds = 3600
         super().__init__(("127.0.0.1", port), MockHandler)
 
@@ -125,6 +126,10 @@ class MockHandler(BaseHTTPRequestHandler):
                     ],
                 }
             ]
+        elif path == "/api/0/settings/classes" and self.server.classes_failures:
+            self.server.classes_failures -= 1
+            self.send_error(503)
+            return
         elif path == "/api/0/settings/classes":
             response = self.server.classes
         elif path.startswith("/api/0/settings/"):
@@ -306,6 +311,29 @@ class OptInTests(unittest.TestCase):
                     "The edit did not make the alert ask for today's time",
                 )
             time.sleep(0.5)
+        process.send_signal(signal.SIGINT)
+        stdout, _ = process.communicate(timeout=5)
+        self.assertEqual(stdout.count("Goal reached!"), 1, stdout)
+
+    def test_category_edit_before_the_first_reading_counts(self):
+        alert = {"category": "Work", "thresholds_minutes": [30], "positive": True}
+        server = self.server({"enabled": True, **QUIET_CONFIG, "alerts": [alert]})
+        server.work_seconds = 60
+        server.classes_failures = 1000
+        process = self.launch(server, "start")
+        self.assertTrue(server.wait_for_heartbeats(1, timeout=5))
+        time.sleep(1)
+        queries = len(server.matching("/query"))
+        server.work_seconds = 3600
+        server.classes_failures = 0
+        with server.changed:
+            self.assertTrue(
+                server.changed.wait_for(
+                    lambda: len(server.matching("/query")) > queries, timeout=15
+                ),
+                "The alert kept the time it counted without the categories",
+            )
+        time.sleep(0.5)
         process.send_signal(signal.SIGINT)
         stdout, _ = process.communicate(timeout=5)
         self.assertEqual(stdout.count("Goal reached!"), 1, stdout)
