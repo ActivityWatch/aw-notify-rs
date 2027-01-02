@@ -9,7 +9,7 @@ use aw_client_rust::queries::{DesktopQueryParams, QueryParams, QueryParamsBase};
 use aw_models::TimeInterval;
 use chrono::{DateTime, Duration, Local, TimeZone, Utc};
 use clap::Parser;
-use crossbeam_channel::{bounded, unbounded, Receiver};
+use crossbeam_channel::{bounded, select, unbounded, Receiver};
 use dashmap::DashMap;
 use hostname::get as get_hostname;
 use jiff::{civil::Date as JiffDate, tz::TimeZone as JiffTimeZone, Timestamp, Zoned};
@@ -115,12 +115,23 @@ pub enum CategoryAggregation {
 }
 
 // Configuration structures
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlertConfig {
     pub category: String,
     pub label: Option<String>,
     pub thresholds_minutes: Vec<u64>,
     pub positive: bool,
+}
+
+impl AlertConfig {
+    fn thresholds(&self) -> Vec<Duration> {
+        // Nothing beyond a day is ever reached, and a huge number would overflow.
+        const WEEK: u64 = 7 * 24 * 60;
+        self.thresholds_minutes
+            .iter()
+            .map(|&minutes| Duration::minutes(minutes.min(WEEK) as i64))
+            .collect()
+    }
 }
 
 impl Default for AlertConfig {
@@ -279,6 +290,41 @@ fn with_local_fallback(
         merged[key] = value;
     }
     serde_json::from_value(merged)
+}
+
+/// Send the alerts of the server setting whenever they change. In its own thread, so that a
+/// server that doesn't answer can't hold up the alerts, the lease or a shutdown.
+fn watch_saved_alerts() -> Receiver<Vec<AlertConfig>> {
+    let (tx, rx) = unbounded();
+    thread::spawn(move || {
+        let client = AW_CLIENT.get().expect("AW_CLIENT not initialized");
+        let mut last = serde_json::Value::Null;
+        loop {
+            if let Ok(setting) = client.get_setting("aw-notify") {
+                if let Some(alerts) = changed_alerts(&setting, &mut last) {
+                    let _ = tx.send(alerts);
+                }
+            }
+            thread::sleep(time::Duration::from_secs(10));
+        }
+    });
+    rx
+}
+
+/// The alerts in `setting` if they differ from `last`. `None` also when it has none or they
+/// can't be read: those that apply so far stay.
+fn changed_alerts(
+    setting: &serde_json::Value,
+    last: &mut serde_json::Value,
+) -> Option<Vec<AlertConfig>> {
+    let alerts = setting.get("alerts")?;
+    if alerts == last {
+        return None;
+    }
+    *last = alerts.clone();
+    serde_json::from_value(alerts.clone())
+        .map_err(|e| log::warn!("Keeping the alerts as they are, can't read the new ones: {e}"))
+        .ok()
 }
 
 /// The local config, for a server setting that can't be read as a whole. Its `enabled`
@@ -592,6 +638,22 @@ impl CategoryAlert {
         }
     }
 
+    fn from_config(config: &AlertConfig) -> Self {
+        Self::new(
+            &config.category,
+            config.thresholds(),
+            config.label.as_deref(),
+            config.positive,
+        )
+    }
+
+    fn is_for(&self, config: &AlertConfig) -> bool {
+        self.category == config.category
+            && self.label == *config.label.as_ref().unwrap_or(&config.category)
+            && self.thresholds == config.thresholds()
+            && self.positive == config.positive
+    }
+
     /// Start a new logical day afresh. update() only overwrites time_spent when
     /// today's query lists the category, so yesterday's total is cleared here too.
     ///
@@ -740,36 +802,32 @@ impl CategoryAlert {
     }
 }
 
-fn threshold_alerts(shutdown_rx: Receiver<()>, alert_configs: Vec<AlertConfig>) -> Result<()> {
-    log::info!("Starting threshold alerts monitoring...");
-
-    // Create alerts from configuration. Without any, the loop below still runs: it
-    // refreshes the lease heartbeat.
-    let mut alerts: Vec<CategoryAlert> = alert_configs
-        .into_iter()
-        .map(|config| {
-            let thresholds: Vec<Duration> = config
-                .thresholds_minutes
-                .into_iter()
-                .map(|minutes| Duration::minutes(minutes as i64))
-                .collect();
-
-            CategoryAlert::new(
-                &config.category,
-                thresholds,
-                config.label.as_deref(),
-                config.positive,
-            )
-        })
-        .collect();
-
-    log::info!("Configured {} alert(s)", alerts.len());
-
-    // Run through them once to check if any thresholds have been reached (silent)
-    for alert in &mut alerts {
+/// Apply the saved alerts. Those that didn't change keep what they know about today, so none
+/// fires twice or is missed. New and changed ones start as they do at launch: a limit that
+/// was already passed stays silent.
+fn apply_alerts(alerts: &mut Vec<CategoryAlert>, configs: &[AlertConfig]) {
+    let mut old = std::mem::take(alerts);
+    for config in configs {
+        if let Some(i) = old.iter().position(|alert| alert.is_for(config)) {
+            alerts.push(old.swap_remove(i));
+            continue;
+        }
+        let mut alert = CategoryAlert::from_config(config);
         alert.update();
         alert.check(true);
+        alerts.push(alert);
     }
+}
+
+fn threshold_alerts(shutdown_rx: Receiver<()>, mut configs: Vec<AlertConfig>) -> Result<()> {
+    log::info!("Starting threshold alerts monitoring...");
+
+    // Without any alerts, the loop below still runs: it refreshes the lease heartbeat and
+    // notices when the user adds one.
+    let mut alerts = Vec::new();
+    apply_alerts(&mut alerts, &configs);
+    log::info!("Configured {} alert(s)", alerts.len());
+    let saved_alerts = watch_saved_alerts();
 
     // Main monitoring loop (like Python)
     loop {
@@ -795,20 +853,26 @@ fn threshold_alerts(shutdown_rx: Receiver<()>, alert_configs: Vec<AlertConfig>) 
             }
         }
 
-        // Wait for shutdown signal or timeout (10 seconds for normal monitoring)
-        match shutdown_rx.recv_timeout(time::Duration::from_secs(10)) {
-            Ok(_) => {
-                log::info!("Shutdown signal received, stopping threshold alerts monitoring");
+        // Wait for the shutdown signal or changed alerts, 10 seconds at most
+        select! {
+            recv(shutdown_rx) -> signal => {
+                match signal {
+                    Ok(_) => log::info!("Shutdown signal received, stopping threshold alerts monitoring"),
+                    Err(_) => log::warn!("Shutdown channel disconnected, stopping threshold alerts monitoring"),
+                }
                 break;
             }
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                // Normal timeout, continue monitoring
-                continue;
+            recv(saved_alerts) -> saved => {
+                if let Some(saved) = saved.ok().filter(|saved| *saved != configs) {
+                    // An alert is often saved right after its category.
+                    CLASSES_CACHE.clear();
+                    TIME_CACHE.clear();
+                    apply_alerts(&mut alerts, &saved);
+                    log::info!("Alerts changed, now {} alert(s)", alerts.len());
+                    configs = saved;
+                }
             }
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                log::warn!("Shutdown channel disconnected, stopping threshold alerts monitoring");
-                break;
-            }
+            default(time::Duration::from_secs(10)) => {}
         }
     }
 
@@ -2489,6 +2553,76 @@ mod tests {
         alert.check(true);
         assert_eq!(alert.max_triggered, Duration::hours(2));
         (alert, day)
+    }
+
+    #[test]
+    fn only_changed_and_readable_alerts_are_taken_over() {
+        let mut last = serde_json::Value::Null;
+        let mut read = |setting| changed_alerts(&setting, &mut last);
+        let work = |minutes| serde_json::json!({"enabled": true, "alerts": [{"category": "Work", "thresholds_minutes": [minutes], "positive": true}]});
+
+        assert_eq!(read(work(480)).unwrap()[0].thresholds_minutes, vec![480]);
+        assert_eq!(read(work(480)), None);
+        // Gone for a moment, without alerts (only the tray toggle), or unreadable.
+        assert_eq!(read(serde_json::json!(null)), None);
+        assert_eq!(read(serde_json::json!({"enabled": true})), None);
+        assert_eq!(read(work(480)), None);
+        assert_eq!(read(serde_json::json!({"alerts": "off"})), None);
+        // The user removed them all.
+        assert_eq!(read(serde_json::json!({"alerts": []})), Some(vec![]));
+    }
+
+    #[test]
+    fn a_huge_threshold_does_not_overflow() {
+        for minutes in [1_000_000_000_000, i64::MAX as u64, u64::MAX] {
+            let mut alert = CategoryAlert::from_config(&make_alert("Work", vec![minutes]));
+            alert.time_spent = Duration::hours(24);
+            alert.check(true);
+            assert_eq!(alert.max_triggered, Duration::zero());
+            assert!(Utc::now() + alert.time_to_next_threshold().unwrap() > Utc::now());
+        }
+    }
+
+    #[test]
+    fn unchanged_alerts_keep_their_day_when_others_change() {
+        let (alert, day) = alert_after_long_day();
+        let work = AlertConfig {
+            category: "Work".to_string(),
+            label: None,
+            thresholds_minutes: vec![60, 120],
+            positive: false,
+        };
+        let mut alerts = vec![
+            CategoryAlert::from_config(&make_alert("Media", vec![45])),
+            alert,
+        ];
+
+        apply_alerts(&mut alerts, std::slice::from_ref(&work));
+
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].day, Some(day));
+        assert_eq!(alerts[0].max_triggered, Duration::hours(2));
+
+        for changed in [
+            AlertConfig {
+                thresholds_minutes: vec![60],
+                ..work.clone()
+            },
+            AlertConfig {
+                positive: true,
+                ..work.clone()
+            },
+            AlertConfig {
+                label: Some("Job".to_string()),
+                ..work.clone()
+            },
+            AlertConfig {
+                category: "Work > Mail".to_string(),
+                ..work.clone()
+            },
+        ] {
+            assert!(!alerts[0].is_for(&changed), "{changed:?}");
+        }
     }
 
     #[test]
