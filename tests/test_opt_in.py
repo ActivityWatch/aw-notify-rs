@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BINARY = Path(os.environ.get("AW_NOTIFY_BIN", ROOT / "target/debug/aw-notify"))
 ALERT_TYPES = {
     "threshold",
+    "break",
     "checkin",
     "productivity_score",
     "new_day",

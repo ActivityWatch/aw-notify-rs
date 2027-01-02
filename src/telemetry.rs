@@ -16,6 +16,7 @@ const PULSETIME: f64 = 10.0;
 #[derive(Clone, Copy, Debug)]
 pub enum AlertType {
     Threshold,
+    Break,
     Checkin,
     ProductivityScore,
     NewDay,
@@ -27,6 +28,7 @@ impl AlertType {
     fn key(self) -> &'static str {
         match self {
             Self::Threshold => "threshold",
+            Self::Break => "break",
             Self::Checkin => "checkin",
             Self::ProductivityScore => "productivity_score",
             Self::NewDay => "new_day",
@@ -56,6 +58,7 @@ impl Telemetry {
             counts: Mutex::new(
                 [
                     AlertType::Threshold,
+                    AlertType::Break,
                     AlertType::Checkin,
                     AlertType::ProductivityScore,
                     AlertType::NewDay,
