@@ -270,6 +270,24 @@ class OptInTests(unittest.TestCase):
         self.assertIn("now 2 alert(s)", stderr)
         self.assertNotIn("Goal reached!", stdout, "Passed before it was set: not news")
 
+    def test_malformed_setting_keeps_local_alerts_while_running(self):
+        alert = {"category": "Work", "thresholds_minutes": [480], "positive": True}
+        server = self.server({"enabled": True, "http_port": "x", "alerts": [alert] * 2})
+        process = self.launch(server, "start", suggest=True)
+        with server.changed:
+            # Once at the start, then twice by the watcher for saved alerts.
+            self.assertTrue(
+                server.changed.wait_for(
+                    lambda: len(server.matching("/settings/aw-notify")) >= 3, timeout=20
+                ),
+                "The setting was not read again",
+            )
+        time.sleep(0.5)
+        process.send_signal(signal.SIGINT)
+        _, stderr = process.communicate(timeout=5)
+        self.assertIn("Configured 1 alert(s)", stderr)
+        self.assertNotIn("Alerts changed", stderr)
+
     def test_sigint_does_not_wait_for_stalled_setting(self):
         server = self.server({"enabled": True, **QUIET_CONFIG})
         process = self.launch(server, "start")

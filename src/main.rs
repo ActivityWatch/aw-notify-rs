@@ -311,19 +311,20 @@ fn watch_saved_alerts() -> Receiver<Vec<AlertConfig>> {
     rx
 }
 
-/// The alerts in `setting` if they differ from `last`. `None` also when it has none or they
-/// can't be read: those that apply so far stay.
+/// The alerts in `setting` if it differs from `last`. `None` also when it has none, or when any
+/// of it can't be read, as at the start: the alerts that apply so far stay.
 fn changed_alerts(
     setting: &serde_json::Value,
     last: &mut serde_json::Value,
 ) -> Option<Vec<AlertConfig>> {
-    let alerts = setting.get("alerts")?;
-    if alerts == last {
+    setting.get("alerts")?;
+    if setting == last {
         return None;
     }
-    *last = alerts.clone();
-    serde_json::from_value(alerts.clone())
-        .map_err(|e| log::warn!("Keeping the alerts as they are, can't read the new ones: {e}"))
+    *last = setting.clone();
+    with_local_fallback(setting.clone(), &NotificationConfig::default())
+        .map(|config| config.alerts)
+        .map_err(|e| log::warn!("Keeping the alerts as they are, can't read the setting: {e}"))
         .ok()
 }
 
@@ -2595,6 +2596,11 @@ mod tests {
         assert_eq!(read(serde_json::json!({"enabled": true})), None);
         assert_eq!(read(work(480)), None);
         assert_eq!(read(serde_json::json!({"alerts": "off"})), None);
+        // Another key is unreadable: the start uses the local alerts then, so they stay.
+        let mut malformed = work(60);
+        malformed["http_port"] = "x".into();
+        assert_eq!(read(malformed), None);
+        assert_eq!(read(work(60)).unwrap()[0].thresholds_minutes, vec![60]);
         // The user removed them all.
         assert_eq!(read(serde_json::json!({"alerts": []})), Some(vec![]));
     }
