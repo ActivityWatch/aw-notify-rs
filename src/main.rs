@@ -292,18 +292,32 @@ fn with_local_fallback(
     serde_json::from_value(merged)
 }
 
-/// Send the alerts of the server setting whenever they change. In its own thread, so that a
+/// What the user saved in the web UI while this runs.
+enum Saved {
+    Alerts(Vec<AlertConfig>),
+    Categories,
+}
+
+/// Tell when the alerts or the categories on the server change. In its own thread, so that a
 /// server that doesn't answer can't hold up the alerts, the lease or a shutdown.
-fn watch_saved_alerts() -> Receiver<Vec<AlertConfig>> {
+fn watch_settings() -> Receiver<Saved> {
     let (tx, rx) = unbounded();
     thread::spawn(move || {
         let client = AW_CLIENT.get().expect("AW_CLIENT not initialized");
         let mut last = serde_json::Value::Null;
+        let mut last_classes = None;
         loop {
             if let Ok(setting) = client.get_setting("aw-notify") {
                 if let Some(alerts) = changed_alerts(&setting, &mut last) {
-                    let _ = tx.send(alerts);
+                    let _ = tx.send(Saved::Alerts(alerts));
                 }
+            }
+            if let Ok(classes) = client.get_setting("classes") {
+                // The first reading is what the alerts start with.
+                if last_classes.as_ref().is_some_and(|last| *last != classes) {
+                    let _ = tx.send(Saved::Categories);
+                }
+                last_classes = Some(classes);
             }
             thread::sleep(time::Duration::from_secs(10));
         }
@@ -760,6 +774,13 @@ impl CategoryAlert {
         }
     }
 
+    /// Ask for today's time at the next update, however far away the next limit seemed.
+    /// Limits that were already announced stay announced.
+    fn read_again(&mut self) {
+        self.last_check = Utc.timestamp_opt(0, 0).unwrap();
+        self.time_spent = Duration::zero();
+    }
+
     fn is_earlier_default(&self) -> bool {
         EARLIER_DEFAULT_LIMITS.iter().any(|(category, minutes)| {
             self.category == *category
@@ -847,7 +868,7 @@ fn threshold_alerts(shutdown_rx: Receiver<()>, mut configs: Vec<AlertConfig>) ->
     let mut alerts = Vec::new();
     apply_alerts(&mut alerts, &configs);
     log::info!("Configured {} alert(s)", alerts.len());
-    let mut saved_alerts = watch_saved_alerts();
+    let mut saved_settings = watch_settings();
 
     // Main monitoring loop (like Python)
     loop {
@@ -875,7 +896,7 @@ fn threshold_alerts(shutdown_rx: Receiver<()>, mut configs: Vec<AlertConfig>) ->
             }
         }
 
-        // Wait for the shutdown signal or changed alerts, 10 seconds at most
+        // Wait for the shutdown signal or changed settings, 10 seconds at most
         select! {
             recv(shutdown_rx) -> signal => {
                 match signal {
@@ -884,22 +905,31 @@ fn threshold_alerts(shutdown_rx: Receiver<()>, mut configs: Vec<AlertConfig>) ->
                 }
                 break;
             }
-            recv(saved_alerts) -> saved => {
-                let Ok(saved) = saved else {
-                    // The watcher ended. Its closed channel would be ready at once, every time.
-                    log::error!("No longer watching for changed alerts");
-                    saved_alerts = never();
-                    continue;
-                };
-                if saved != configs {
-                    // An alert is often saved right after its category.
+            recv(saved_settings) -> saved => match saved {
+                Ok(Saved::Alerts(saved)) => {
+                    if saved != configs {
+                        // An alert is often saved right after its category.
+                        CLASSES_CACHE.clear();
+                        TIME_CACHE.clear();
+                        apply_alerts(&mut alerts, &saved);
+                        log::info!("Alerts changed, now {} alert(s)", alerts.len());
+                        configs = saved;
+                    }
+                }
+                Ok(Saved::Categories) => {
+                    // The edit can move hours into a category at once, so no alert can rely
+                    // on its last reading.
                     CLASSES_CACHE.clear();
                     TIME_CACHE.clear();
-                    apply_alerts(&mut alerts, &saved);
-                    log::info!("Alerts changed, now {} alert(s)", alerts.len());
-                    configs = saved;
+                    alerts.iter_mut().for_each(CategoryAlert::read_again);
+                    log::info!("Categories changed, reading today's time again");
                 }
-            }
+                Err(_) => {
+                    // The watcher ended. Its closed channel would be ready at once, every time.
+                    log::error!("No longer watching for changed settings");
+                    saved_settings = never();
+                }
+            },
             default(time::Duration::from_secs(10)) => {}
         }
     }
@@ -2731,6 +2761,24 @@ mod tests {
         alert.record(next_check, limit, Ok(hour));
         assert!(alert.loaded);
         assert_eq!(alert.time_spent, Duration::hours(1));
+    }
+
+    #[test]
+    fn a_category_edit_makes_an_alert_read_at_once_without_repeating_itself() {
+        let (mut alert, _) = alert_after_long_day();
+        alert.thresholds.push(Duration::hours(8));
+        let now = Utc::now();
+        alert.last_check = now;
+        assert!(alert.last_check + alert.time_to_next_threshold().unwrap() > now);
+
+        alert.read_again();
+        let wait = alert.time_to_next_threshold().unwrap();
+        assert!(alert.last_check + wait < now);
+
+        // The edit moved everything out of the category, so the query no longer lists it.
+        alert.record(now, wait, Ok(HashMap::new()));
+        assert_eq!(alert.time_spent, Duration::zero());
+        assert_eq!(alert.max_triggered, Duration::hours(2));
     }
 
     #[test]

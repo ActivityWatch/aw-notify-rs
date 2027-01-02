@@ -64,6 +64,8 @@ class MockActivityWatch(ThreadingHTTPServer):
         self.release_heartbeat = None
         self.release_setting = None
         self.info_failures = 0
+        self.classes = None
+        self.work_seconds = 3600
         super().__init__(("127.0.0.1", port), MockHandler)
 
     def matching(self, suffix):
@@ -115,9 +117,16 @@ class MockHandler(BaseHTTPRequestHandler):
             response = [
                 {
                     "duration": 3600,
-                    "cat_events": [{"duration": 3600, "data": {"$category": ["Work"]}}],
+                    "cat_events": [
+                        {
+                            "duration": self.server.work_seconds,
+                            "data": {"$category": ["Work"]},
+                        }
+                    ],
                 }
             ]
+        elif path == "/api/0/settings/classes":
+            response = self.server.classes
         elif path.startswith("/api/0/settings/"):
             response = None
         elif self.command == "POST" and path.startswith("/api/0/buckets/"):
@@ -269,6 +278,37 @@ class OptInTests(unittest.TestCase):
         stdout, stderr = process.communicate(timeout=5)
         self.assertIn("now 2 alert(s)", stderr)
         self.assertNotIn("Goal reached!", stdout, "Passed before it was set: not news")
+
+    def test_category_edit_brings_the_goal_it_reaches_once(self):
+        alert = {"category": "Work", "thresholds_minutes": [30], "positive": True}
+        server = self.server({"enabled": True, **QUIET_CONFIG, "alerts": [alert]})
+        server.work_seconds = 60
+        process = self.launch(server, "start")
+        self.assertTrue(server.wait_for_heartbeats(1, timeout=5))
+        time.sleep(1)  # the summaries at startup ask for today's time, too
+
+        # The first edit moves an hour into Work, the second one changes nothing there.
+        for pattern in ("Editor", "Editor|Terminal"):
+            queries = len(server.matching("/query"))
+            server.work_seconds = 3600
+            server.classes = [
+                {
+                    "id": 0,
+                    "name": ["Work"],
+                    "rule": {"type": "regex", "regex": pattern},
+                }
+            ]
+            with server.changed:
+                self.assertTrue(
+                    server.changed.wait_for(
+                        lambda: len(server.matching("/query")) > queries, timeout=15
+                    ),
+                    "The edit did not make the alert ask for today's time",
+                )
+            time.sleep(0.5)
+        process.send_signal(signal.SIGINT)
+        stdout, _ = process.communicate(timeout=5)
+        self.assertEqual(stdout.count("Goal reached!"), 1, stdout)
 
     def test_malformed_setting_keeps_local_alerts_while_running(self):
         alert = {"category": "Work", "thresholds_minutes": [480], "positive": True}
