@@ -9,7 +9,7 @@ use aw_client_rust::queries::{DesktopQueryParams, QueryParams, QueryParamsBase};
 use aw_models::TimeInterval;
 use chrono::{DateTime, Duration, Local, TimeZone, Utc};
 use clap::Parser;
-use crossbeam_channel::{bounded, select, unbounded, Receiver};
+use crossbeam_channel::{bounded, never, select, unbounded, Receiver};
 use dashmap::DashMap;
 use hostname::get as get_hostname;
 use jiff::{civil::Date as JiffDate, tz::TimeZone as JiffTimeZone, Timestamp, Zoned};
@@ -619,6 +619,8 @@ struct CategoryAlert {
     /// Logical day that max_triggered and time_spent belong to.
     day: Option<JiffDate>,
     last_check: DateTime<Utc>,
+    /// False until today's time was read once. Limits passed before that are not news.
+    loaded: bool,
     positive: bool,
     last_status: Option<String>,
 }
@@ -633,6 +635,7 @@ impl CategoryAlert {
             time_spent: Duration::zero(),
             day: None,
             last_check: Utc.timestamp_opt(0, 0).unwrap(),
+            loaded: false,
             positive,
             last_status: None,
         }
@@ -723,17 +726,36 @@ impl CategoryAlert {
 
         if now.with_timezone(&Utc) > (self.last_check + time_to_threshold) {
             // Get time data (will use cached version if available)
-            match get_time(None, CategoryAggregation::AllLevels) {
-                Ok(cat_time) => {
-                    if let Some(&seconds) = cat_time.get(&self.category) {
-                        self.time_spent = Duration::seconds(seconds as i64);
-                    }
+            self.record(
+                now.with_timezone(&Utc),
+                time_to_threshold,
+                get_time(None, CategoryAggregation::AllLevels),
+            );
+        }
+    }
+
+    /// Take over the result of a query made at `now`, when the next limit was
+    /// `time_to_threshold` of use away.
+    fn record(
+        &mut self,
+        now: DateTime<Utc>,
+        time_to_threshold: Duration,
+        cat_time: Result<HashMap<String, f64>>,
+    ) {
+        match cat_time {
+            Ok(cat_time) => {
+                if let Some(&seconds) = cat_time.get(&self.category) {
+                    self.time_spent = Duration::seconds(seconds as i64);
                 }
-                Err(e) => {
-                    log::error!("Error getting time for {}: {}", self.category, e);
-                }
+                self.loaded = true;
+                self.last_check = now;
             }
-            self.last_check = now.with_timezone(&Utc);
+            Err(e) => {
+                log::error!("Error getting time for {}: {}", self.category, e);
+                // The limit may already be passed, so ask again in a minute instead of
+                // waiting as long as a fresh reading would allow.
+                self.last_check = now - time_to_threshold + Duration::seconds(CACHE_TTL_SECONDS);
+            }
         }
     }
 
@@ -812,10 +834,7 @@ fn apply_alerts(alerts: &mut Vec<CategoryAlert>, configs: &[AlertConfig]) {
             alerts.push(old.swap_remove(i));
             continue;
         }
-        let mut alert = CategoryAlert::from_config(config);
-        alert.update();
-        alert.check(true);
-        alerts.push(alert);
+        alerts.push(CategoryAlert::from_config(config));
     }
 }
 
@@ -827,13 +846,15 @@ fn threshold_alerts(shutdown_rx: Receiver<()>, mut configs: Vec<AlertConfig>) ->
     let mut alerts = Vec::new();
     apply_alerts(&mut alerts, &configs);
     log::info!("Configured {} alert(s)", alerts.len());
-    let saved_alerts = watch_saved_alerts();
+    let mut saved_alerts = watch_saved_alerts();
 
     // Main monitoring loop (like Python)
     loop {
         for alert in &mut alerts {
+            // Limits that were already passed at the first reading stay silent.
+            let silent = !alert.loaded;
             alert.update();
-            alert.check(false);
+            alert.check(silent);
 
             // Log status changes (like Python)
             let status = alert.status();
@@ -863,7 +884,13 @@ fn threshold_alerts(shutdown_rx: Receiver<()>, mut configs: Vec<AlertConfig>) ->
                 break;
             }
             recv(saved_alerts) -> saved => {
-                if let Some(saved) = saved.ok().filter(|saved| *saved != configs) {
+                let Ok(saved) = saved else {
+                    // The watcher ended. Its closed channel would be ready at once, every time.
+                    log::error!("No longer watching for changed alerts");
+                    saved_alerts = never();
+                    continue;
+                };
+                if saved != configs {
                     // An alert is often saved right after its category.
                     CLASSES_CACHE.clear();
                     TIME_CACHE.clear();
@@ -2581,6 +2608,23 @@ mod tests {
             assert_eq!(alert.max_triggered, Duration::zero());
             assert!(Utc::now() + alert.time_to_next_threshold().unwrap() > Utc::now());
         }
+    }
+
+    #[test]
+    fn a_saved_alert_asks_again_soon_when_its_first_reading_fails() {
+        let now = Utc::now();
+        let limit = Duration::minutes(30);
+        let mut alert = CategoryAlert::from_config(&make_alert("Work", vec![30]));
+
+        alert.record(now, limit, Err(anyhow!("server restarting")));
+        assert!(!alert.loaded);
+        let next_check = alert.last_check + alert.time_to_next_threshold().unwrap();
+        assert_eq!(next_check, now + Duration::minutes(1));
+
+        let hour = HashMap::from([("Work".to_string(), 3600.0)]);
+        alert.record(next_check, limit, Ok(hour));
+        assert!(alert.loaded);
+        assert_eq!(alert.time_spent, Duration::hours(1));
     }
 
     #[test]
