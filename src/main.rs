@@ -63,7 +63,8 @@ pub struct QueuedNotification {
 type CacheValue = (DateTime<Utc>, HashMap<String, f64>);
 static TIME_CACHE: Lazy<DashMap<String, CacheValue>> = Lazy::new(DashMap::new);
 
-type ClassesCacheValue = (DateTime<Utc>, Vec<ClassSetting>);
+/// `None` when the user has no saved categories, and the defaults apply.
+type ClassesCacheValue = (DateTime<Utc>, Option<Vec<ClassSetting>>);
 static CLASSES_CACHE: Lazy<DashMap<String, ClassesCacheValue>> = Lazy::new(DashMap::new);
 
 // Constants (matching Python exactly)
@@ -976,7 +977,7 @@ fn query_activitywatch(date: Option<DateTime<Utc>>) -> Result<HashMap<String, f6
 
     let base_params = QueryParamsBase {
         bid_browsers: get_browser_buckets(client, &hostname),
-        classes: get_server_classes(),
+        classes: get_server_classes()?,
         filter_classes: vec![],
         filter_afk: true,
         include_audible: true,
@@ -1088,11 +1089,10 @@ fn get_category_score(name: &[String], classes: &[ClassSetting]) -> f64 {
 
 fn calculate_productivity_score(date: Option<DateTime<Utc>>) -> Result<Option<(f64, f64)>> {
     let raw_cat_time = get_time(date, CategoryAggregation::None)?;
-    let classes = get_server_classes_settings();
-
-    if classes.is_empty() {
-        return Ok(None);
-    }
+    let classes = match get_server_classes_settings()? {
+        Some(classes) if !classes.is_empty() => classes,
+        _ => return Ok(None),
+    };
 
     let mut total_score = 0.0;
     let mut productive_time = 0.0;
@@ -1663,7 +1663,7 @@ fn get_active_status(hostname: &str) -> Result<Option<bool>> {
 
     let base_params = QueryParamsBase {
         bid_browsers: get_browser_buckets(client, hostname),
-        classes: get_server_classes(),
+        classes: get_server_classes()?,
         filter_classes: vec![],
         filter_afk: true,
         include_audible: true,
@@ -1951,40 +1951,86 @@ fn decode_unicode_escapes(s: &str) -> String {
 }
 
 // === CATEGORY MATCHING AND PROCESSING FUNCTIONS ===
-fn get_server_classes_settings() -> Vec<ClassSetting> {
-    if let Some(entry) = CLASSES_CACHE.get("classes") {
-        let (cached_time, cached_data) = entry.value();
-        if (Local::now().with_timezone(&Utc) - *cached_time).num_seconds() < CACHE_TTL_SECONDS * 5 {
-            return cached_data.clone();
+/// The user's categories, or `None` if none were ever saved.
+///
+/// An error keeps the last known categories. It is never answered with the defaults: time
+/// sorted by other rules would miss the user's own limits and trigger wrong ones.
+fn get_server_classes_settings() -> Result<Option<Vec<ClassSetting>>> {
+    let cached = CLASSES_CACHE.get("classes").map(|e| e.value().clone());
+    if let Some((cached_time, classes)) = &cached {
+        if (Utc::now() - *cached_time).num_seconds() < CACHE_TTL_SECONDS * 5 {
+            return Ok(classes.clone());
         }
     }
 
-    let client = AW_CLIENT.get().expect("AW_CLIENT not initialized");
-    let classes = client
-        .get_setting("classes")
-        .map(|setting_value| {
-            if setting_value.is_null() {
-                return Vec::new();
+    let client = AW_CLIENT
+        .get()
+        .ok_or_else(|| anyhow!("Client not initialized"))?;
+    let classes = match client.get_setting("classes") {
+        Ok(value) => parse_classes(value),
+        Err(e) => match cached {
+            Some((_, classes)) => {
+                log::warn!("Failed to get categories, using the last known: {}", e);
+                return Ok(classes);
             }
+            None => return Err(anyhow!("Failed to get categories: {}", e)),
+        },
+    };
 
-            match serde_json::from_value::<Vec<ClassSetting>>(setting_value) {
-                Ok(classes) => classes,
-                Err(e) => {
-                    log::warn!("Failed to deserialize classes setting: {}", e);
-                    Vec::new()
-                }
-            }
-        })
-        .unwrap_or_else(|_| {
-            log::warn!("Failed to get classes from server");
-            Vec::new()
-        });
+    CLASSES_CACHE.insert("classes".to_string(), (Utc::now(), classes.clone()));
+    Ok(classes)
+}
 
-    CLASSES_CACHE.insert(
-        "classes".to_string(),
-        (Local::now().with_timezone(&Utc), classes.clone()),
-    );
-    classes
+/// Read the `classes` setting. An empty list means that the user removed every category.
+fn parse_classes(value: serde_json::Value) -> Option<Vec<ClassSetting>> {
+    let value = match value {
+        // Some settings were saved as JSON inside a string (ActivityWatch/activitywatch#1067).
+        serde_json::Value::String(s) => {
+            serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s))
+        }
+        value => value,
+    };
+    match value {
+        serde_json::Value::Array(classes) => {
+            Some(classes.into_iter().filter_map(parse_class).collect())
+        }
+        serde_json::Value::Null => None,
+        _ => {
+            log::warn!("The saved categories are not a list, using the defaults");
+            None
+        }
+    }
+}
+
+/// Read one category, repairing what earlier category editors saved the way aw-webui does
+/// (`repairCategorySettings`): `null` in names, and rules without a type. One that still
+/// can't be read is left out, so that it doesn't take the others with it.
+fn parse_class(mut class: serde_json::Value) -> Option<ClassSetting> {
+    let has_regex = class["rule"]["regex"]
+        .as_str()
+        .is_some_and(|regex| !regex.is_empty());
+
+    if let Some(name) = class.get_mut("name").and_then(|name| name.as_array_mut()) {
+        let unnamed = name.last().is_some_and(|part| part.is_null());
+        if unnamed && !has_regex {
+            return None;
+        }
+        name.retain(|part| !part.is_null());
+        if unnamed {
+            name.push("Unnamed".into());
+        }
+    }
+    if let Some(rule) = class.get_mut("rule").and_then(|rule| rule.as_object_mut()) {
+        if rule.get("type").is_none_or(|value| value.is_null()) && has_regex {
+            rule.insert("type".to_string(), "regex".into());
+        }
+        rule.retain(|_, value| !value.is_null());
+        rule.entry("type").or_insert_with(|| "none".into());
+    }
+
+    serde_json::from_value(class)
+        .map_err(|e| log::warn!("Ignoring a category that can't be read: {}", e))
+        .ok()
 }
 
 /// Fetch the `always_active_pattern` setting, treating an empty/blank pattern as
@@ -2055,14 +2101,24 @@ fn canonical_events(params: &QueryParams) -> String {
         .replace(&format!("{block_end}\n"), &format!("{block_end};\n"))
 }
 
-// Get categorization classes from server with fallback to defaults
-fn get_server_classes() -> Vec<(CategoryId, CategorySpec)> {
-    let class_settings = get_server_classes_settings();
-    if class_settings.is_empty() {
-        return default_classes();
-    }
+// Get categorization classes from server, or the defaults if none were saved
+fn get_server_classes() -> Result<Vec<(CategoryId, CategorySpec)>> {
+    Ok(get_server_classes_settings()?.map_or_else(default_classes, query_classes))
+}
 
-    class_settings
+/// The rules for the query. Without any, aw-client-rust leaves out the `categorize` step and
+/// the server rejects the query, so an empty list becomes one rule that never matches.
+fn query_classes(classes: Vec<ClassSetting>) -> Vec<(CategoryId, CategorySpec)> {
+    if classes.is_empty() {
+        let never = CategorySpec {
+            spec_type: "none".to_string(),
+            regex: String::new(),
+            ignore_case: false,
+            fields: None,
+        };
+        return vec![(vec!["Uncategorized".to_string()], never)];
+    }
+    classes
         .into_iter()
         .map(|class| (class.name, class.rule))
         .collect()
@@ -2773,6 +2829,71 @@ mod tests {
         ] {
             assert!(!alerts[0].is_for(&changed), "{changed:?}");
         }
+    }
+
+    #[test]
+    fn a_failed_query_does_not_put_off_the_next_check() {
+        let now = Utc::now();
+        let limit = Duration::hours(4);
+        let mut alert = CategoryAlert::new("Work", vec![limit], None, true);
+
+        alert.record(now, limit, Err(anyhow!("server restarting")));
+        assert!(!alert.loaded, "limits passed before the first reading");
+        let next_check = alert.last_check + alert.time_to_next_threshold().unwrap();
+        assert_eq!(next_check, now + Duration::minutes(1));
+
+        let reading = HashMap::from([("Work".to_string(), 3.0 * 3600.0)]);
+        alert.record(now, limit, Ok(reading));
+        assert!(alert.loaded);
+        let next_check = alert.last_check + alert.time_to_next_threshold().unwrap();
+        assert_eq!(next_check, now + Duration::hours(1));
+    }
+
+    fn class_names(classes: serde_json::Value) -> Option<Vec<(String, String)>> {
+        let classes = parse_classes(classes)?.into_iter();
+        Some(
+            classes
+                .map(|c| (c.name.join(" > "), c.rule.spec_type))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_damaged_category_keeps_the_others() {
+        let classes = serde_json::json!([
+            {"id": 0, "name": ["Deep Work"], "rule": {"type": "regex", "regex": "Editor"}},
+            {"name": ["Null type"], "rule": {"type": null}},
+            {"name": ["No type"], "rule": {}},
+            {"name": ["Untyped"], "rule": {"regex": "x", "ignore_case": null}},
+            {"name": ["Null type regex"], "rule": {"type": null, "regex": "Editor"}},
+            {"name": [null, "Programming"], "rule": {"type": "regex", "regex": "vim"}},
+            {"name": ["Work", null], "rule": {"type": "regex", "regex": "y"}},
+            {"name": [null], "rule": {"type": "none"}},
+            {"name": "not a list", "rule": {"type": "none"}},
+            {"name": ["No rule"]},
+            null,
+        ]);
+        let expected = [
+            ("Deep Work", "regex"),
+            ("Null type", "none"),
+            ("No type", "none"),
+            ("Untyped", "regex"),
+            ("Null type regex", "regex"),
+            ("Programming", "regex"),
+            ("Work > Unnamed", "regex"),
+        ]
+        .map(|(name, rule)| (name.to_string(), rule.to_string()));
+        assert_eq!(class_names(classes.clone()).unwrap(), expected);
+
+        let in_a_string = serde_json::Value::String(classes.to_string());
+        assert_eq!(class_names(in_a_string).unwrap(), expected);
+    }
+
+    #[test]
+    fn only_unsaved_categories_become_the_defaults() {
+        assert_eq!(class_names(serde_json::Value::Null), None);
+        assert_eq!(class_names(serde_json::json!([])), Some(vec![]));
+        assert_eq!(query_classes(vec![])[0].1.spec_type, "none");
     }
 
     #[test]
