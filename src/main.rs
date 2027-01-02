@@ -1423,12 +1423,61 @@ fn calculate_new_day_polling_interval(_now: DateTime<Local>) -> time::Duration {
     time::Duration::from_secs(5 * 60) // 5 minutes
 }
 
+/// Tells the user once when the server cannot save new events, and once when it
+/// can again.
+#[derive(Default)]
+struct SaveMonitor {
+    failing_polls: u32,
+    healthy_polls: u32,
+    notified: bool,
+}
+
+impl SaveMonitor {
+    /// A single failed poll may be one bad write that the next one clears.
+    const POLLS_BEFORE_NOTICE: u32 = 2;
+
+    /// Title and text of the notice to show after this poll, if any.
+    /// `writes_failing` is `None` when the server did not answer.
+    fn poll(&mut self, writes_failing: Option<bool>) -> Option<(&'static str, &'static str)> {
+        if writes_failing == Some(true) {
+            self.healthy_polls = 0;
+            self.failing_polls = self.failing_polls.saturating_add(1);
+            if self.failing_polls >= Self::POLLS_BEFORE_NOTICE && !self.notified {
+                self.notified = true;
+                return Some((
+                    "Activity Not Saved",
+                    "ActivityWatch can't save new activity. Your disk may be full.",
+                ));
+            }
+            return None;
+        }
+        self.failing_polls = 0;
+        // An unreachable server cannot establish recovery.
+        if writes_failing.is_none() {
+            self.healthy_polls = 0;
+            return None;
+        }
+        self.healthy_polls = self.healthy_polls.saturating_add(1);
+        // One successful write on a nearly full disk need not mean recovery.
+        if self.healthy_polls >= Self::POLLS_BEFORE_NOTICE && std::mem::take(&mut self.notified) {
+            Some((
+                "Activity Saved Again",
+                "ActivityWatch can save new activity again.",
+            ))
+        } else {
+            None
+        }
+    }
+}
+
 fn start_server_monitor(shutdown_rx: Receiver<()>) {
     thread::spawn(move || {
         log::info!("Starting server monitor thread");
+        let mut save_monitor = SaveMonitor::default();
 
         loop {
-            let current_status = check_server_availability();
+            let info = AW_CLIENT.get().and_then(|client| client.get_info().ok());
+            let current_status = info.is_some();
             let previous_status = SERVER_AVAILABLE.load(Ordering::Relaxed);
 
             if current_status != previous_status {
@@ -1452,6 +1501,14 @@ fn start_server_monitor(shutdown_rx: Receiver<()>) {
                     }
                 }
                 SERVER_AVAILABLE.store(current_status, Ordering::Relaxed);
+            }
+
+            let writes_failing = info.map(|info| info.writes_failing);
+            if let Some((title, message)) = save_monitor.poll(writes_failing) {
+                log::warn!("{}", message);
+                if let Err(e) = notify(AlertType::ServerStatus, title, message) {
+                    log::error!("Failed to send notification about saving: {}", e);
+                }
             }
 
             // Wait for shutdown signal or timeout (10 seconds for monitoring)
@@ -1713,17 +1770,6 @@ RETURN = {{"duration": duration}};"#,
     } else {
         log::warn!("No duration in query result, can't determine activity status");
         Ok(None)
-    }
-}
-
-fn check_server_availability() -> bool {
-    if let Some(client) = AW_CLIENT.get() {
-        match client.get_info() {
-            Ok(_) => true,
-            Err(_e) => false,
-        }
-    } else {
-        false
     }
 }
 
@@ -2830,6 +2876,58 @@ mod tests {
             key("2026-01-02T04:00[Europe/Stockholm]")?
         );
         Ok(())
+    }
+
+    #[test]
+    fn save_monitor_notifies_once_per_failure() {
+        let mut monitor = SaveMonitor::default();
+        let mut poll = |failing| monitor.poll(failing).map(|(title, _)| title);
+
+        let (failing, saving, offline) = (Some(true), Some(false), None);
+
+        assert_eq!(poll(failing), None, "one bad write is not a full disk");
+        assert_eq!(poll(saving), None, "nothing was announced");
+
+        assert_eq!(poll(failing), None);
+        assert_eq!(poll(offline), None);
+        assert_eq!(poll(failing), None, "not two polls in a row");
+        assert_eq!(poll(failing), Some("Activity Not Saved"));
+        assert_eq!(poll(failing), None);
+        assert_eq!(poll(offline), None, "unknown, so not saving again");
+        assert_eq!(poll(saving), None, "one good poll is not recovery");
+        assert_eq!(poll(saving), Some("Activity Saved Again"));
+        assert_eq!(poll(saving), None);
+    }
+
+    #[test]
+    fn save_monitor_does_not_repeat_notices_when_writes_flap() {
+        let mut monitor = SaveMonitor::default();
+        let mut notices = Vec::new();
+        // The monitor samples every ten seconds. An hour of two bad polls
+        // followed by one good poll must not produce 240 desktop notices.
+        for _ in 0..120 {
+            for status in [Some(true), Some(true), Some(false)] {
+                if let Some((title, _)) = monitor.poll(status) {
+                    notices.push(title);
+                }
+            }
+        }
+        assert_eq!(notices, ["Activity Not Saved"]);
+        assert_eq!(monitor.poll(None), None, "offline interrupts recovery");
+        assert_eq!(monitor.poll(Some(false)), None);
+        assert_eq!(monitor.poll(None), None);
+        assert_eq!(monitor.poll(Some(false)), None);
+        assert_eq!(
+            monitor.poll(Some(false)).map(|(title, _)| title),
+            Some("Activity Saved Again")
+        );
+        assert_eq!(monitor.poll(Some(false)), None);
+        assert_eq!(monitor.poll(Some(true)), None);
+        assert_eq!(
+            monitor.poll(Some(true)).map(|(title, _)| title),
+            Some("Activity Not Saved"),
+            "a later sustained failure still warns"
+        );
     }
 
     #[test]

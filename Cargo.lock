@@ -228,7 +228,7 @@ checksum = "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8"
 [[package]]
 name = "aw-client-rust"
 version = "0.1.0"
-source = "git+https://github.com/ActivityWatch/aw-server-rust?branch=master#5184ba3a50d60c7405a99defa60ff563765b05b4"
+source = "git+https://github.com/ActivityWatch/aw-server-rust?branch=master#d53453db872428cda689a01b3e7556ddf3f07f92"
 dependencies = [
  "aw-models",
  "aw-transform",
@@ -250,7 +250,7 @@ dependencies = [
 [[package]]
 name = "aw-models"
 version = "0.1.0"
-source = "git+https://github.com/ActivityWatch/aw-server-rust?branch=master#5184ba3a50d60c7405a99defa60ff563765b05b4"
+source = "git+https://github.com/ActivityWatch/aw-server-rust?branch=master#d53453db872428cda689a01b3e7556ddf3f07f92"
 dependencies = [
  "chrono",
  "log",
@@ -298,7 +298,7 @@ dependencies = [
 [[package]]
 name = "aw-transform"
 version = "0.1.0"
-source = "git+https://github.com/ActivityWatch/aw-server-rust?branch=master#5184ba3a50d60c7405a99defa60ff563765b05b4"
+source = "git+https://github.com/ActivityWatch/aw-server-rust?branch=master#d53453db872428cda689a01b3e7556ddf3f07f92"
 dependencies = [
  "aw-models",
  "chrono",
@@ -635,7 +635,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.2",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
