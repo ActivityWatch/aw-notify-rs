@@ -2021,7 +2021,7 @@ fn parse_class(mut class: serde_json::Value) -> Option<ClassSetting> {
         }
     }
     if let Some(rule) = class.get_mut("rule").and_then(|rule| rule.as_object_mut()) {
-        if !rule.contains_key("type") && has_regex {
+        if rule.get("type").is_none_or(|value| value.is_null()) && has_regex {
             rule.insert("type".to_string(), "regex".into());
         }
         rule.retain(|_, value| !value.is_null());
@@ -2865,6 +2865,7 @@ mod tests {
             {"name": ["Null type"], "rule": {"type": null}},
             {"name": ["No type"], "rule": {}},
             {"name": ["Untyped"], "rule": {"regex": "x", "ignore_case": null}},
+            {"name": ["Null type regex"], "rule": {"type": null, "regex": "Editor"}},
             {"name": [null, "Programming"], "rule": {"type": "regex", "regex": "vim"}},
             {"name": ["Work", null], "rule": {"type": "regex", "regex": "y"}},
             {"name": [null], "rule": {"type": "none"}},
@@ -2877,6 +2878,7 @@ mod tests {
             ("Null type", "none"),
             ("No type", "none"),
             ("Untyped", "regex"),
+            ("Null type regex", "regex"),
             ("Programming", "regex"),
             ("Work > Unnamed", "regex"),
         ]
