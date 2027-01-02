@@ -131,9 +131,12 @@ so multiple modules won't spam the user.
 ### Endpoint
 
 ```
-POST http://127.0.0.1:<http_port>/notify        # http_port defaults to 5667
+POST http://127.0.0.1:<http_port>/notify
 Content-Type: application/json
 ```
+
+The endpoint is off by default. Set `http_port = 5667` in the config to turn it on.
+It only takes requests with that content type, addressed to `127.0.0.1` or `localhost`.
 
 Request body:
 
@@ -149,6 +152,8 @@ Responses:
 |--------|---------------------------------------------------------------|
 | `200`  | Queued for display.                                           |
 | `400`  | Invalid or oversized JSON body.                              |
+| `403`  | The `Host` header isn't `127.0.0.1` or `localhost`.          |
+| `415`  | `Content-Type` isn't `application/json`.                     |
 | `429`  | Notification queue is full — back off and retry later.       |
 | `503`  | Service not ready to accept notifications.                  |
 | `404`  | Wrong path or method.                                       |
@@ -316,7 +321,7 @@ The configuration file supports the following options:
 - `hourly_checkins`: Enable/disable hourly activity summaries (default: false)
 - `new_day_greetings`: Enable/disable new day greeting notifications (default: true)
 - `server_monitoring`: Enable/disable ActivityWatch server monitoring alerts (default: true)
-- `http_port`: Port for the local HTTP API that other modules use to send notifications (default: 0, which is off). See [Sending notifications from other modules](#sending-notifications-from-other-modules).
+- `http_port`: Port for the local HTTP API that other modules use to send notifications (default: 0, which is off; the clients expect 5667). See [Sending notifications from other modules](#sending-notifications-from-other-modules).
 
 #### Category Alerts
 Configure custom category alerts using the `[[alerts]]` sections:

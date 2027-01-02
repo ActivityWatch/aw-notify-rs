@@ -1475,6 +1475,38 @@ fn start_server_monitor(shutdown_rx: Receiver<()>) {
     });
 }
 
+/// Why a notification request is refused, as a status code and a message, if it is.
+///
+/// Only local programs are meant to use the endpoint. A web page can't send
+/// `application/json` to another origin without a preflight, which this server
+/// doesn't answer, and a page on a name that resolves to 127.0.0.1 sends that
+/// name as `Host`.
+fn refuse_request(headers: &[tiny_http::Header]) -> Option<(u16, &'static str)> {
+    let value = |name: &'static str| {
+        headers
+            .iter()
+            .find(|header| header.field.equiv(name))
+            .map(|header| header.value.as_str())
+    };
+    if !value("Host").is_some_and(is_loopback_host) {
+        return Some((403, "Host must be 127.0.0.1 or localhost"));
+    }
+    let media_type = value("Content-Type").and_then(|value| value.split(';').next());
+    if !media_type.is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json")) {
+        return Some((415, "Content-Type must be application/json"));
+    }
+    None
+}
+
+/// Whether a `Host` header names this machine, with or without a port.
+fn is_loopback_host(host: &str) -> bool {
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    };
+    name == HTTP_HOST || name.eq_ignore_ascii_case("localhost")
+}
+
 fn start_http_server(shutdown_rx: Receiver<()>, port: u16) {
     thread::spawn(move || {
         let addr = format!("{}:{}", HTTP_HOST, port);
@@ -1503,6 +1535,14 @@ fn start_http_server(shutdown_rx: Receiver<()>, port: u16) {
                     // Ignore any query string so e.g. "/notify?foo=bar" still matches.
                     let path = request.url().split('?').next().unwrap_or("");
                     if request.method().as_str() == "POST" && path == "/notify" {
+                        if let Some((status, reason)) = refuse_request(request.headers()) {
+                            log::warn!("Refused HTTP notification request: {}", reason);
+                            let response =
+                                tiny_http::Response::from_string(reason).with_status_code(status);
+                            let _ = request.respond(response);
+                            continue;
+                        }
+
                         let mut content = String::new();
                         // Cap the body size so a misbehaving local client can't OOM the daemon.
                         let reader: &mut dyn Read = request.as_reader();
@@ -2224,6 +2264,66 @@ fn get_all_level_categories_for_notifications(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Send one request to the endpoint and return the status code.
+    fn post_notify(port: u16, headers: &str) -> u16 {
+        use std::io::Write;
+        let body = r#"{"title":"t","message":"m"}"#;
+        let mut stream = std::net::TcpStream::connect((HTTP_HOST, port)).unwrap();
+        write!(
+            stream,
+            "POST /notify HTTP/1.1\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer.split(' ').nth(1).unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn http_endpoint_takes_json_for_this_machine_only() {
+        let port = std::net::TcpListener::bind((HTTP_HOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let (_shutdown_tx, shutdown_rx) = crossbeam_channel::bounded(1);
+        start_http_server(shutdown_rx, port);
+        for _ in 0..100 {
+            if std::net::TcpStream::connect((HTTP_HOST, port)).is_ok() {
+                break;
+            }
+            thread::sleep(time::Duration::from_millis(20));
+        }
+
+        let local = format!("Host: 127.0.0.1:{port}\r\n");
+        let json = "Content-Type: application/json\r\n";
+        // 503: accepted, but no notification queue runs in this test.
+        for headers in [
+            format!("{local}{json}"),
+            format!("Host: LOCALHOST:{port}\r\n{json}"),
+            format!("Host: localhost\r\n{json}"),
+            format!("{local}content-type: Application/JSON; charset=utf-8\r\n"),
+        ] {
+            assert_eq!(post_notify(port, &headers), 503, "{headers}");
+        }
+        for headers in [
+            local.clone(),
+            format!("{local}Content-Type: text/plain\r\n"),
+            format!("{local}Content-Type: text/plain; application/json\r\n"),
+        ] {
+            assert_eq!(post_notify(port, &headers), 415, "{headers}");
+        }
+        for headers in [
+            json.to_string(),
+            format!("Host: example.com:{port}\r\n{json}"),
+            format!("Host: localhost.example.com\r\n{json}"),
+            format!("Host: 127.0.0.1.example.com:{port}\r\n{json}"),
+        ] {
+            assert_eq!(post_notify(port, &headers), 403, "{headers}");
+        }
+    }
 
     #[test]
     fn example_config_matches_the_defaults() {
