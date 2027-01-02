@@ -1985,7 +1985,9 @@ fn get_server_classes_settings() -> Result<Option<Vec<ClassSetting>>> {
 fn parse_classes(value: serde_json::Value) -> Option<Vec<ClassSetting>> {
     let value = match value {
         // Some settings were saved as JSON inside a string (ActivityWatch/activitywatch#1067).
-        serde_json::Value::String(s) => serde_json::from_str(&s).unwrap_or_default(),
+        serde_json::Value::String(s) => {
+            serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s))
+        }
         value => value,
     };
     match value {
